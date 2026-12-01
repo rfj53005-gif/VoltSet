@@ -42,4 +42,64 @@ class BootSetStatusTest {
         assertEquals(4, locked.runningIndex)
         assertNull(locked.pendingIndex(2))
     }
+
+    @Test
+    fun scmiVerificationResolvesSdamResetWithoutBogusPendingReboot() {
+        // SDAM2 reset to Set 1 (or 0) after boot, while SCMI proves Set 6 is active on hardware.
+        val resetToSet1 = BootSetStatus(
+            firstSdamIndex = 1,
+            previousTargetIndex = 6,
+            stagedThisBootIndex = null,
+            firmwareIndex = null,
+            scmiInferredIndex = 6,
+        )
+        assertTrue(resetToSet1.rebootReadbackMismatch)
+        assertTrue(resetToSet1.inferredFromScmi)
+        assertFalse(resetToSet1.sdamUnappliedByFirmware)
+        assertEquals(6, resetToSet1.runningIndex)
+        assertTrue(resetToSet1.isSdamResetAfterBoot(1))
+        assertTrue(resetToSet1.isSdamResetAfterBoot(0))
+        // Must not tell the user "Set 1 is staged pending reboot" when SDAM2 was cleared by system.
+        assertNull(resetToSet1.pendingIndex(1))
+
+        // After user/auto-restore re-arms SDAM2 to Set 6, reset warning clears and no reboot is needed.
+        val rearmed = resetToSet1.copy(stagedThisBootIndex = 6)
+        assertEquals(6, rearmed.runningIndex)
+        assertFalse(rearmed.isSdamResetAfterBoot(6))
+        assertNull(rearmed.pendingIndex(6))
+
+        // If the user explicitly stages Set 1 back, pendingIndex must report Set 1.
+        val explicitStock = resetToSet1.copy(stagedThisBootIndex = 1)
+        assertFalse(explicitStock.isSdamResetAfterBoot(1))
+        assertEquals(1, explicitStock.pendingIndex(1))
+    }
+
+    @Test
+    fun detectsDroppedToStockAndSdamUnappliedByFirmware() {
+        // Actual drop to Set 1 across reboot: SCMI matches Set 1, SDAM was reset to 0/1.
+        val dropped = BootSetStatus(
+            firstSdamIndex = 0,
+            previousTargetIndex = 6,
+            stagedThisBootIndex = null,
+            firmwareIndex = null,
+            scmiInferredIndex = 1,
+        )
+        assertTrue(dropped.inferredFromScmi)
+        assertEquals(1, dropped.runningIndex)
+        assertFalse(dropped.isSdamResetAfterBoot(0))
+        assertNull(dropped.pendingIndex(0))
+
+        // SDAM preserved Set 6 across reboot, yet live SCMI still matches stock Set 1.
+        val unapplied = BootSetStatus(
+            firstSdamIndex = 6,
+            previousTargetIndex = 6,
+            stagedThisBootIndex = null,
+            firmwareIndex = null,
+            scmiInferredIndex = 1,
+        )
+        assertFalse(unapplied.inferredFromScmi)
+        assertTrue(unapplied.sdamUnappliedByFirmware)
+        assertEquals(6, unapplied.runningIndex)
+        assertFalse(unapplied.isSdamResetAfterBoot(6))
+    }
 }

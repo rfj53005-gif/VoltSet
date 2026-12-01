@@ -153,6 +153,11 @@ object CompatibilityChecker {
         } else {
             null
         }
+        val nibbleMatches = regByte != null && input.sdamCpussIndex != null && input.sdamGlobalIndex != null &&
+            (((regByte and 0x80) != 0) || ((regByte and 0x70) == 0)) &&
+            (((regByte and 0x08) != 0) || ((regByte and 0x07) == 0)) &&
+            (if ((regByte and 0x80) != 0) (regByte ushr 4) and 0x7 else 0) == input.sdamCpussIndex &&
+            (if ((regByte and 0x08) != 0) regByte and 0x7 else 0) == input.sdamGlobalIndex
         items += when {
             regByte != null && expectedByte != null && regByte == expectedByte -> CompatibilityCheckItem(
                 id = "reg7151",
@@ -160,6 +165,14 @@ object CompatibilityChecker {
                 status = CheckStatus.PASS,
                 summary = "0x${regHexClean.uppercase(Locale.US)}（与 get_overrides 完全一致）",
                 detail = "PMIC regmap $rmNode 寄存器 0x7151 实时字节校验匹配目标格式 (CPUSS/Global valid 位均置 1)。",
+                blocking = false,
+            )
+            regByte != null && nibbleMatches -> CompatibilityCheckItem(
+                id = "reg7151",
+                title = "PMIC SDAM 寄存器 (0x7151)",
+                status = CheckStatus.PASS,
+                summary = "0x${regHexClean.uppercase(Locale.US)}（已清零/未置位，与 get_overrides 一致）",
+                detail = "PMIC regmap $rmNode 寄存器 0x7151 当前部分或全部 valid 位为 0（固件默认或启动后重置），与读回索引一致。",
                 blocking = false,
             )
             regByte != null && expectedByte != null -> CompatibilityCheckItem(
@@ -452,9 +465,9 @@ object CompatibilityChecker {
         appendLine("SDAM: ${snapshot.sdamCpussIndex ?: "?"}/${snapshot.sdamGlobalIndex ?: "?"} 0x7151=${snapshot.reg7151Hex ?: "--"}")
         with(snapshot.bootSet) {
             appendLine(
-                "开机档推定=${runningIndex ?: "?"} 固件锁档=${firmwareIndex ?: "—"} " +
+                "开机档推定=${runningIndex ?: "?"}${if (inferredFromScmi) "(SCMI实测)" else ""} 固件锁档=${firmwareIndex ?: "—"} " +
                     "本次首次读回=${firstSdamIndex ?: "?"} 上次启动写入=${previousTargetIndex ?: "—"} " +
-                    "当前待重启=${snapshot.pendingSetIndex ?: "—"}",
+                    "SCMI核对=${scmiInferredIndex ?: "—"} 当前待重启=${snapshot.pendingSetIndex ?: "—"}",
             )
         }
         appendLine()

@@ -6,15 +6,41 @@ data class BootSetStatus(
     val previousTargetIndex: Int?,
     val stagedThisBootIndex: Int?,
     val firmwareIndex: Int?,
+    val scmiInferredIndex: Int? = null,
 ) {
     val rebootReadbackMismatch: Boolean
         get() = previousTargetIndex != null && firstSdamIndex != null && previousTargetIndex != firstSdamIndex
 
+    /** True when SDAM alone could not confirm the running Set, so live SCMI verified it against baseline. */
+    val inferredFromScmi: Boolean
+        get() = firmwareIndex == null &&
+            !(firstSdamIndex != null && firstSdamIndex in 1..7 && !rebootReadbackMismatch) &&
+            scmiInferredIndex != null && scmiInferredIndex in 1..7
+
+    /** True when SDAM kept an undervolt Set across reboot, yet live SCMI still matches stock Set 1. */
+    val sdamUnappliedByFirmware: Boolean
+        get() = firmwareIndex == null &&
+            firstSdamIndex != null && firstSdamIndex in 2..7 && !rebootReadbackMismatch &&
+            scmiInferredIndex == 1
+
     val runningIndex: Int?
-        get() = firmwareIndex ?: firstSdamIndex?.takeIf { it in 1..7 && !rebootReadbackMismatch }
+        get() = firmwareIndex
+            ?: firstSdamIndex?.takeIf { it in 1..7 && !rebootReadbackMismatch }
+            ?: scmiInferredIndex?.takeIf { it in 1..7 }
+
+    /**
+     * True when CPU is verified running an undervolt Set (2..7) via SCMI,
+     * yet SDAM2 was cleared/reset by firmware/system without the user staging another Set this boot.
+     */
+    fun isSdamResetAfterBoot(liveSdamIndex: Int?): Boolean {
+        if (firmwareIndex != null || stagedThisBootIndex != null || !inferredFromScmi) return false
+        val running = runningIndex?.takeIf { it in 2..7 } ?: return false
+        return liveSdamIndex != null && liveSdamIndex != running
+    }
 
     fun pendingIndex(liveSdamIndex: Int?): Int? {
         if (firmwareIndex != null || liveSdamIndex == null || liveSdamIndex !in 1..7) return null
+        if (isSdamResetAfterBoot(liveSdamIndex)) return null
         val current = runningIndex
         return liveSdamIndex.takeIf { if (current != null) it != current else it == stagedThisBootIndex }
     }

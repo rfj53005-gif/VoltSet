@@ -115,10 +115,13 @@ object ScmiPlanParser {
 
     fun summarizeByCluster(rows: List<VoltageDiffRow>, domain: Int): ClusterVoltageStats {
         val filtered = rows.filter { it.domain == domain }
-        val deltas = filtered.mapNotNull { it.deltaMv }
+        return summarizeDeltas(domain, filtered.size, filtered.mapNotNull { it.deltaMv })
+    }
+
+    internal fun summarizeDeltas(domain: Int, totalBins: Int, deltas: List<Int>): ClusterVoltageStats {
         return ClusterVoltageStats(
             domain = domain,
-            totalBins = filtered.size,
+            totalBins = totalBins,
             loweredBins = deltas.count { it < 0 },
             unchangedBins = deltas.count { it == 0 },
             raisedBins = deltas.count { it > 0 },

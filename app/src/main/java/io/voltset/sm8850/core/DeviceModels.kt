@@ -75,6 +75,9 @@ data class DeviceSnapshot(
 
     val pendingReboot: Boolean get() = pendingSetIndex != null
 
+    /** True when SCMI confirms an active undervolt Set (2..7), yet SDAM2 was cleared/reset after boot. */
+    val sdamResetAfterBoot: Boolean get() = bootSet.isSdamResetAfterBoot(sdamCpussIndex)
+
     /** Effective Set profile currently running on CPU hardware (based on bootCpussIndex). */
     val activeBootSet: VoltageSetProfile?
         get() = bootCpussIndex?.let { id -> pdpCdb?.sets?.firstOrNull { it.setId == id } }
@@ -92,7 +95,7 @@ data class DeviceSnapshot(
         get() = (pdpCdb?.overrideSetId ?: 0) != 0
 
     fun canSelectSet(setId: Int): Boolean =
-        canWriteOverrides && sdamCpussIndex != null && sdamGlobalIndex != null &&
+        setId in 1..7 && canWriteOverrides && sdamCpussIndex != null && sdamGlobalIndex != null &&
             !overrideLockedByFirmware && setId != sdamCpussIndex &&
             (setId == 1 || (compatibility.level != CompatibilityLevel.UNSUPPORTED &&
                 pdpCdb?.sets?.any { it.setId == setId } == true))

@@ -239,7 +239,14 @@ private fun QualityCard(
                             appendLine("VoltSet 体质电压表 · ${snapshot.deviceModel}")
                             appendLine("SCMI 计划电压 · 综合参考分 ${report.score}")
                             appendLine("读表来源：$sourceLabel")
-                            snapshot.bootCpussIndex?.let { appendLine("开机档位 Set $it（${if (snapshot.bootSet.firmwareIndex == null) "推定" else "固件锁定"}）") }
+                            snapshot.bootCpussIndex?.let {
+                                val src = when {
+                                    snapshot.bootSet.firmwareIndex != null -> "固件锁定"
+                                    snapshot.bootSet.inferredFromScmi -> "SCMI 实测确认"
+                                    else -> "推定"
+                                }
+                                appendLine("开机档位 Set $it（$src）")
+                            }
                             for (cluster in report.clusters) {
                                 appendLine()
                                 appendLine("PDP${cluster.domain} · ${cluster.score} 分 · C=${cluster.coefficient}")
@@ -339,6 +346,8 @@ private fun ScmiSummaryCard(
                     Text(
                         text = when {
                             snapshot.bootSet.firmwareIndex != null -> "固件锁定 Set ${snapshot.bootSet.firmwareIndex}$sourceSuffix"
+                            snapshot.bootSet.inferredFromScmi && snapshot.bootCpussIndex != null ->
+                                "本次开机 Set ${snapshot.bootCpussIndex}（SCMI 实测确认）$sourceSuffix"
                             snapshot.bootCpussIndex != null -> "本次开机推定 Set ${snapshot.bootCpussIndex}$sourceSuffix"
                             else -> "本次开机档待确认$sourceSuffix"
                         },

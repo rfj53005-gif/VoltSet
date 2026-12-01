@@ -58,7 +58,7 @@ object CdtInspector {
 
         val off0 = u16Le(bytes, 14)
         val size0 = u16Le(bytes, 16)
-        if (off0 < 14 || size0 < 6 || off0 + size0 > bytes.size) {
+        if (off0 < 18 || size0 < 6 || off0 + size0 > bytes.size) {
             return corrupt("CDT Platform Info 块越界 (off=$off0, size=$size0)")
         }
 
@@ -72,10 +72,13 @@ object CdtInspector {
                 detail = "原厂精简 v6 CDT（9 字节，Key 7 未开启）",
             )
         }
+        if (version !in 3..6) {
+            return corrupt("不支持的 CDT 版本 (v$version)")
+        }
 
-        val hdrLen = when {
-            version == 3 -> 6
-            version >= 6 -> 10
+        val hdrLen = when (version) {
+            3 -> 6
+            6 -> 10
             else -> 7
         }
         if (size0 < hdrLen) {
@@ -93,7 +96,7 @@ object CdtInspector {
             val k = bytes[off0 + hdrLen + i * 2].toInt() and 0xFF
             val v = bytes[off0 + hdrLen + i * 2 + 1].toInt() and 0xFF
             pairs += k to v
-            if (k == 7) {
+            if (k == 7 && (v != 0 || key7Value == null)) {
                 key7Value = v
             }
         }

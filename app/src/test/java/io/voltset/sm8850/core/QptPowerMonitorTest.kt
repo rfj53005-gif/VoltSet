@@ -173,4 +173,64 @@ class QptPowerMonitorTest {
         assertEquals(0, legacyRestored[1]!!.avgCpu1Mhz)
         assertNull(legacyRestored[1]!!.avgCpuTempC)
     }
+
+    @Test
+    fun sessionTrackerMatchesFullSummaryAcrossEvictionNullsResyncAndReset() {
+        val tracker = QptSessionTracker(maxSamples = 4)
+        val unbounded = QptSessionTracker(maxSamples = 0)
+        assertNull(tracker.snapshot())
+        assertFalse(tracker.isFrozen)
+
+        val stream = listOf(
+            QptInstantPower(100.0, 200.0, 50.0, 0.0, 1000L, 1200_000, 2000_000, 0L, 40.0),
+            QptInstantPower(null, 300.0, null, 10.0, 2000L, 0, 2400_000, 0L, null),
+            QptInstantPower(250.0, null, 80.0, null, 500L, 1800_000, 0, 0L, 44.5),
+            QptInstantPower(0.0, 0.0, 0.0, 0.0, 1000L, 800_000, 1000_000, 0L, 41.0),
+            QptInstantPower(0.0, 0.0, 0.0, 0.0, 1000L, 800_000, 1000_000, 0L, 41.0),
+            QptInstantPower(0.0, 0.0, 0.0, 0.0, 1000L, 800_000, 1000_000, 0L, 41.0),
+            QptInstantPower(400.0, 600.0, 120.0, 20.0, 1500L, 2200_000, 3200_000, 0L, 46.0),
+            QptInstantPower(500.0, 700.0, 140.0, 30.0, 500L, 2400_000, 3400_000, 0L, 48.0),
+            QptInstantPower(null, null, 90.0, null, 1000L, 0, 0, 0L, null),
+        )
+
+        val window = mutableListOf<QptInstantPower>()
+        for ((idx, sample) in stream.withIndex()) {
+            val inc = tracker.add(sample)
+            val all = unbounded.add(sample)
+            if (window.size >= 4) window.removeAt(0)
+            window.add(sample)
+            val ref = QptPowerParser.summarizeSession(window)!!
+            val refAll = QptPowerParser.summarizeSession(stream.subList(0, idx + 1))!!
+
+            assertEquals(ref.sampleCount, inc.sampleCount)
+            assertEquals(ref.elapsedSec, inc.elapsedSec, 1e-6)
+            assertNullableEquals(ref.avgCpuMidMw, inc.avgCpuMidMw)
+            assertNullableEquals(ref.avgCpuLargeMw, inc.avgCpuLargeMw)
+            assertNullableEquals(ref.avgCpuTotalMw, inc.avgCpuTotalMw)
+            assertNullableEquals(ref.avgGpuMw, inc.avgGpuMw)
+            assertNullableEquals(ref.avgNspMw, inc.avgNspMw)
+            assertEquals(ref.avgCpu0Mhz, inc.avgCpu0Mhz)
+            assertEquals(ref.avgCpu1Mhz, inc.avgCpu1Mhz)
+            assertNullableEquals(ref.avgCpuTempC, inc.avgCpuTempC)
+
+            assertEquals(refAll.sampleCount, all.sampleCount)
+            assertNullableEquals(refAll.avgCpuTotalMw, all.avgCpuTotalMw)
+            assertEquals(window.takeLast(2), tracker.recentHistory(2))
+            assertEquals(idx == 5, tracker.isFrozen)
+        }
+
+        tracker.clear()
+        assertNull(tracker.snapshot())
+        assertTrue(tracker.recentHistory(10).isEmpty())
+        assertFalse(tracker.isFrozen)
+    }
+
+    private fun assertNullableEquals(expected: Double?, actual: Double?) {
+        if (expected == null) {
+            assertNull(actual)
+        } else {
+            assertNotNull(actual)
+            assertEquals(expected, actual!!, 1e-6)
+        }
+    }
 }

@@ -129,7 +129,7 @@ internal fun VoltSetApp(
                     actions = {
                         IconButton(
                             onClick = if (showingGpu) gpuModel::refresh else onRefresh,
-                            enabled = if (showingGpu) !gpuState.busy && !gpuState.stressRunning else !state.busy,
+                            enabled = if (showingGpu) !gpuState.busy && !gpuState.stressRunning else !state.busy && !state.cpuStressRunning,
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_refresh),

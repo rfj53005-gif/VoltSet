@@ -70,6 +70,156 @@ data class SavedSetPowerRecord(
     val avgCpuTempC: Double? = null,
 )
 
+/**
+ * Bounded (or unbounded when [maxSamples] <= 0) incremental accumulator for QPT session statistics.
+ * Updates in O(1) per sample and periodically resyncs weighted sums on eviction to prevent drift.
+ */
+class QptSessionTracker(private val maxSamples: Int = 600) {
+    private val samples = ArrayDeque<QptInstantPower>()
+    private var sampleCount = 0
+    private var totalMs = 0L
+    private var evictionsSinceResync = 0
+    private var zeroSocStreak = 0
+
+    private val cpuMid = WeightedMetric()
+    private val cpuLarge = WeightedMetric()
+    private val cpuTotal = WeightedMetric()
+    private val gpu = WeightedMetric()
+    private val nsp = WeightedMetric()
+    private val cpu0Mhz = WeightedMetric()
+    private val cpu1Mhz = WeightedMetric()
+    private val cpuTempC = WeightedMetric()
+
+    val isFrozen: Boolean get() = zeroSocStreak >= 3
+
+    fun add(sample: QptInstantPower): QptSessionStats {
+        if (maxSamples > 0) {
+            if (samples.size >= maxSamples) {
+                val evicted = samples.removeFirst()
+                subtractMetrics(evicted)
+                evictionsSinceResync++
+            }
+            samples.addLast(sample)
+        }
+        addMetrics(sample)
+        sampleCount = if (maxSamples > 0) samples.size else sampleCount + 1
+        if (maxSamples > 0 && evictionsSinceResync >= maxSamples) {
+            resync()
+        }
+        zeroSocStreak = if ((sample.socTotalMw ?: 0.0) <= 0.001) zeroSocStreak + 1 else 0
+        return buildSnapshot()
+    }
+
+    fun snapshot(): QptSessionStats? = if (sampleCount == 0) null else buildSnapshot()
+
+    fun recentHistory(limit: Int): List<QptInstantPower> {
+        if (limit <= 0 || samples.isEmpty()) return emptyList()
+        val start = (samples.size - limit).coerceAtLeast(0)
+        val out = ArrayList<QptInstantPower>(samples.size - start)
+        for (i in start until samples.size) {
+            out.add(samples[i])
+        }
+        return out
+    }
+
+    fun clear() {
+        samples.clear()
+        sampleCount = 0
+        totalMs = 0L
+        evictionsSinceResync = 0
+        zeroSocStreak = 0
+        clearMetrics()
+    }
+
+    private fun addMetrics(sample: QptInstantPower) {
+        val w = sample.dtMs.coerceAtLeast(1L)
+        totalMs += w
+        cpuMid.add(sample.cpuMidMw, w)
+        cpuLarge.add(sample.cpuLargeMw, w)
+        cpuTotal.add(sample.cpuTotalMw, w)
+        gpu.add(sample.gpuMw, w)
+        nsp.add(sample.nspMw, w)
+        cpu0Mhz.add(sample.cpu0FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
+        cpu1Mhz.add(sample.cpu1FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
+        cpuTempC.add(sample.cpuTempC, w)
+    }
+
+    private fun subtractMetrics(sample: QptInstantPower) {
+        val w = sample.dtMs.coerceAtLeast(1L)
+        totalMs = (totalMs - w).coerceAtLeast(0L)
+        cpuMid.remove(sample.cpuMidMw, w)
+        cpuLarge.remove(sample.cpuLargeMw, w)
+        cpuTotal.remove(sample.cpuTotalMw, w)
+        gpu.remove(sample.gpuMw, w)
+        nsp.remove(sample.nspMw, w)
+        cpu0Mhz.remove(sample.cpu0FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
+        cpu1Mhz.remove(sample.cpu1FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
+        cpuTempC.remove(sample.cpuTempC, w)
+    }
+
+    private fun clearMetrics() {
+        cpuMid.clear()
+        cpuLarge.clear()
+        cpuTotal.clear()
+        gpu.clear()
+        nsp.clear()
+        cpu0Mhz.clear()
+        cpu1Mhz.clear()
+        cpuTempC.clear()
+    }
+
+    private fun resync() {
+        totalMs = 0L
+        evictionsSinceResync = 0
+        clearMetrics()
+        for (sample in samples) {
+            addMetrics(sample)
+        }
+    }
+
+    private fun buildSnapshot(): QptSessionStats = QptSessionStats(
+        sampleCount = sampleCount,
+        elapsedSec = totalMs.toDouble() / 1000.0,
+        avgCpuMidMw = cpuMid.mean(),
+        avgCpuLargeMw = cpuLarge.mean(),
+        avgCpuTotalMw = cpuTotal.mean(),
+        avgGpuMw = gpu.mean(),
+        avgNspMw = nsp.mean(),
+        avgCpu0Mhz = cpu0Mhz.mean()?.roundToInt() ?: 0,
+        avgCpu1Mhz = cpu1Mhz.mean()?.roundToInt() ?: 0,
+        avgCpuTempC = cpuTempC.mean(),
+    )
+
+    private class WeightedMetric {
+        private var weightedSum = 0.0
+        private var weightMs = 0L
+
+        fun add(value: Double?, weight: Long) {
+            if (value == null) return
+            weightedSum += value * weight
+            weightMs += weight
+        }
+
+        fun remove(value: Double?, weight: Long) {
+            if (value == null) return
+            weightMs -= weight
+            if (weightMs <= 0L) {
+                weightMs = 0L
+                weightedSum = 0.0
+            } else {
+                weightedSum = (weightedSum - value * weight).coerceAtLeast(0.0)
+            }
+        }
+
+        fun mean(): Double? = if (weightMs > 0L) weightedSum / weightMs.toDouble() else null
+
+        fun clear() {
+            weightedSum = 0.0
+            weightMs = 0L
+        }
+    }
+}
+
 /** Parser and calculator for Qualcomm QPT hardware powercap energy counters. */
 object QptPowerParser {
     private const val RAIL_CPU_MID = "cpu-m"

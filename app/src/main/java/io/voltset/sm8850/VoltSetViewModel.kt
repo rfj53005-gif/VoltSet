@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.voltset.sm8850.core.AutoRestoreSnapshot
@@ -15,6 +16,7 @@ import io.voltset.sm8850.core.QptInstantPower
 import io.voltset.sm8850.core.QptPowerParser
 import io.voltset.sm8850.core.QptRawSample
 import io.voltset.sm8850.core.QptSessionStats
+import io.voltset.sm8850.core.QptSessionTracker
 import io.voltset.sm8850.core.SavedSetPowerRecord
 import io.voltset.sm8850.core.ScmiPlanParser
 import io.voltset.sm8850.core.VoltageSetEstimator
@@ -82,7 +84,9 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     private var qptJob: Job? = null
     private var cpuStressJob: Job? = null
     private var lastRawSample: QptRawSample? = null
-    private val qptIntervals = mutableListOf<QptInstantPower>()
+    private val qptTracker = QptSessionTracker(maxSamples = MAX_QPT_SAMPLES)
+    private val stressQptLock = Any()
+    private var stressQptTracker: QptSessionTracker? = null
 
     init {
         val loaded = QptPowerParser.deserializeRecords(powerPrefs.getString(KEY_RECORDS, null))
@@ -114,6 +118,9 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                 }
                 val sharedPower = syncPowerRecordsOnRefresh()
                 val autoRestore = attempt { backend.readAutoRestore() }.getOrNull()
+                if (autoRestore != null) {
+                    AutoRestoreReceiver.setLocalEnabled(getApplication(), autoRestore.config.enabled)
+                }
                 Triple(snap, sharedPower, autoRestore)
             }.onSuccess { (snap, sharedPower, autoRestore) ->
                 lastSuccessfulRefreshMs = SystemClock.elapsedRealtime()
@@ -163,10 +170,24 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         val points = ScmiPlanParser.parseCsv(csv, snap.isSm8850, snap.qualityReport?.coefficients.orEmpty())
         check(points.any { it.domain == 0 } && points.any { it.domain == 1 }) { "原厂基线缺少完整的 CPU 集群数据" }
         val estimates = VoltageSetEstimator.estimateAll(snap.pdpCdb?.sets.orEmpty(), points, snap.pdpHardwareLimits)
+        val scmiInferred = VoltageSetEstimator.inferRunningSetFromScmi(
+            sets = snap.pdpCdb?.sets.orEmpty(),
+            scmiPoints = snap.scmiPoints,
+            baselinePoints = points,
+            setEstimates = estimates,
+            cdtStatus = snap.cdtStatus,
+            preferredHintSetIds = listOfNotNull(
+                snap.bootSet.previousTargetIndex,
+                snap.bootSet.firstSdamIndex?.takeIf { it in 1..7 },
+            ),
+        )
+        val updatedBootSet = snap.bootSet.copy(scmiInferredIndex = scmiInferred)
+        val activeSet = updatedBootSet.runningIndex?.let { id -> snap.pdpCdb?.sets?.firstOrNull { it.setId == id } }
         val updated = snap.copy(
+            bootSet = updatedBootSet,
             baselineSource = BaselineSource.VOLTSET,
             baselinePoints = points,
-            voltageDiffRows = ScmiPlanParser.diff(snap.scmiPoints, points, snap.activeBootSet),
+            voltageDiffRows = ScmiPlanParser.diff(snap.scmiPoints, points, activeSet),
             setEstimates = estimates,
         )
         return updated.copy(compatibility = CompatibilityChecker.evaluateSnapshot(updated))
@@ -196,7 +217,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         if (_state.value.qptMonitoring) return
         val previousJob = qptJob
         lastRawSample = null
-        qptIntervals.clear()
+        qptTracker.clear()
         _state.update {
             it.copy(
                 qptMonitoring = true,
@@ -214,13 +235,12 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                     val previous = lastRawSample
                     lastRawSample = sample
                     val delta = previous?.let { QptPowerParser.computeDelta(it, sample) } ?: return@collect
-                    if (qptIntervals.size >= MAX_QPT_SAMPLES) qptIntervals.removeAt(0)
-                    qptIntervals.add(delta)
-                    val session = QptPowerParser.summarizeSession(qptIntervals)
-                    val frozen = qptIntervals.size >= 3 &&
-                        qptIntervals.subList(qptIntervals.size - 3, qptIntervals.size)
-                            .all { (it.socTotalMw ?: 0.0) <= 0.001 }
-                    val history = qptIntervals.takeLast(MAX_HISTORY_POINTS)
+                    val session = qptTracker.add(delta)
+                    synchronized(stressQptLock) {
+                        stressQptTracker?.add(delta)
+                    }
+                    val frozen = qptTracker.isFrozen
+                    val history = qptTracker.recentHistory(MAX_HISTORY_POINTS)
                     _state.update {
                         it.copy(
                             qptInstant = delta,
@@ -245,7 +265,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
 
     fun resetQptSession() {
         lastRawSample = null
-        qptIntervals.clear()
+        qptTracker.clear()
         _state.update { it.copy(qptInstant = null, qptSession = null, qptHistory = emptyList(), qptError = null) }
     }
 
@@ -257,7 +277,10 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         if (autoStartQpt) {
             startQptMonitorInternal()
         }
-        val startIdx = qptIntervals.size
+        val stressTracker = QptSessionTracker(maxSamples = 0)
+        synchronized(stressQptLock) {
+            stressQptTracker = stressTracker
+        }
         _state.update {
             it.copy(
                 cpuStressRunning = true,
@@ -271,7 +294,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         cpuStressJob = viewModelScope.launch {
             try {
                 val stats = cpuStress.run(mode, seconds) { progress ->
-                    val window = qptWindowSummary(startIdx)
+                    val window = synchronized(stressQptLock) { stressTracker.snapshot() }
                     _state.update {
                         it.copy(
                             cpuStressStats = progress,
@@ -281,7 +304,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                         )
                     }
                 }
-                val window = qptWindowSummary(startIdx)
+                val window = synchronized(stressQptLock) { stressTracker.snapshot() }
                 val msg = if (stats.stoppedForThermal) {
                     "设备热状态过高，已自动停止 CPU 压测"
                 } else {
@@ -302,6 +325,9 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
             } catch (err: Exception) {
                 _state.update { it.copy(cpuStressMessage = err.message ?: "CPU 压测失败") }
             } finally {
+                synchronized(stressQptLock) {
+                    if (stressQptTracker === stressTracker) stressQptTracker = null
+                }
                 _state.update { it.copy(cpuStressRunning = false) }
                 if (autoStartQpt) {
                     stopQptMonitor()
@@ -312,12 +338,6 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
 
     fun stopCpuStress() {
         cpuStressJob?.cancel()
-    }
-
-    private fun qptWindowSummary(startIdx: Int): QptSessionStats? {
-        if (qptIntervals.size <= startIdx) return null
-        val slice = qptIntervals.subList(startIdx, qptIntervals.size).toList()
-        return QptPowerParser.summarizeSession(slice)
     }
 
     fun saveCurrentSetPowerRecord() {
@@ -363,7 +383,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
 
     private fun persistPowerPrefs(records: Map<Int, SavedSetPowerRecord>) {
         val serialized = QptPowerParser.serializeRecords(records)
-        powerPrefs.edit().putString(KEY_RECORDS, serialized).apply()
+        powerPrefs.edit { putString(KEY_RECORDS, serialized) }
     }
 
     private fun persistPowerRecords(records: Map<Int, SavedSetPowerRecord>) {
@@ -387,9 +407,10 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
             attempt {
                 backend.setAutoRestore(enabled, resolvedTarget, snap.bootId, snap.pdpCdbSha256)
             }.onSuccess { cfg ->
+                AutoRestoreReceiver.setLocalEnabled(getApplication(), cfg.enabled)
                 _state.update { st ->
                     val updatedSnapshot = st.autoRestore?.copy(config = cfg)
-                        ?: AutoRestoreSnapshot(moduleInstalled = true, config = cfg)
+                        ?: AutoRestoreSnapshot(moduleInstalled = false, config = cfg)
                     st.copy(
                         busyAction = null,
                         autoRestore = updatedSnapshot,
@@ -454,27 +475,35 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         }
         viewModelScope.launch {
             attempt {
-                val result = backend.applySet(snap.bootId, target.setId, cpussIdx, globalIdx)
+                val result = backend.applySet(snap.bootId, target.setId, cpussIdx, globalIdx, snap.pdpCdbSha256)
                 var syncNote = ""
-                var updatedAutoRestore = current.autoRestore
-                val arCfg = current.autoRestore?.config
-                if (arCfg?.enabled == true) {
+                val arSnap = current.autoRestore
+                var updatedAutoRestore = arSnap
+                val arCfg = arSnap?.config
+                if (arSnap != null && arCfg?.enabled == true) {
                     if (result.sdamCpussIndex == 1) {
                         attempt {
                             backend.setAutoRestore(false, arCfg.targetSet, snap.bootId, snap.pdpCdbSha256)
                         }.onSuccess { nextCfg ->
-                            updatedAutoRestore = updatedAutoRestore.copy(config = nextCfg)
+                            AutoRestoreReceiver.setLocalEnabled(getApplication(), nextCfg.enabled)
+                            updatedAutoRestore = arSnap.copy(config = nextCfg)
                             syncNote = "（已同时关闭开机自动写入）"
+                        }.onFailure { error ->
+                            syncNote = "；关闭开机自动写入失败：${error.message}。请核对开机配置。"
                         }
                     } else if (result.sdamCpussIndex in 2..7 &&
+                        arCfg.targetSet != result.sdamCpussIndex &&
                         arCfg.pdpCdbSha256 != null &&
                         arCfg.pdpCdbSha256 == snap.pdpCdbSha256
                     ) {
                         attempt {
                             backend.setAutoRestore(true, result.sdamCpussIndex, snap.bootId, snap.pdpCdbSha256)
                         }.onSuccess { nextCfg ->
-                            updatedAutoRestore = updatedAutoRestore?.copy(config = nextCfg)
+                            AutoRestoreReceiver.setLocalEnabled(getApplication(), nextCfg.enabled)
+                            updatedAutoRestore = arSnap.copy(config = nextCfg)
                             syncNote = "（开机自动写入已同步为 Set ${result.sdamCpussIndex}）"
+                        }.onFailure { error ->
+                            syncNote = "；同步开机目标失败：${error.message}。请核对开机配置。"
                         }
                     }
                 }

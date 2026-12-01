@@ -489,7 +489,7 @@
     }
     const off0 = u16Le(bytes, 14);
     const size0 = u16Le(bytes, 16);
-    if (off0 < 14 || size0 < 6 || off0 + size0 > bytes.length) {
+    if (off0 < 18 || size0 < 6 || off0 + size0 > bytes.length) {
       return {
         state: 'CORRUPT',
         version: null,
@@ -510,7 +510,17 @@
         detail: '原厂精简 v6 CDT（9 字节，Key 7 未开启）',
       };
     }
-    const hdrLen = version === 3 ? 6 : version >= 6 ? 10 : 7;
+    if (version < 3 || version > 6) {
+      return {
+        state: 'CORRUPT',
+        version: null,
+        key7Value: null,
+        keyPairs: [],
+        key7Enabled: false,
+        detail: `不支持的 CDT 版本 (v${version})`,
+      };
+    }
+    const hdrLen = version === 3 ? 6 : version === 6 ? 10 : 7;
     if (size0 < hdrLen) {
       return {
         state: 'CORRUPT',
@@ -538,7 +548,7 @@
       const k = bytes[off0 + hdrLen + i * 2] & 0xff;
       const v = bytes[off0 + hdrLen + i * 2 + 1] & 0xff;
       pairs.push([k, v]);
-      if (k === 7) key7Value = v;
+      if (k === 7 && (v !== 0 || key7Value === null)) key7Value = v;
     }
     if (key7Value !== null && key7Value !== 0) {
       return {
@@ -722,9 +732,13 @@
   function summarizeByCluster(rows, domain) {
     const filtered = rows.filter((r) => r.domain === domain);
     const deltas = filtered.map((r) => r.deltaMv).filter((d) => d !== null && d !== undefined);
+    return summarizeDeltas(domain, filtered.length, deltas);
+  }
+
+  function summarizeDeltas(domain, totalBins, deltas) {
     return {
       domain,
-      totalBins: filtered.length,
+      totalBins,
       loweredBins: deltas.filter((d) => d < 0).length,
       unchangedBins: deltas.filter((d) => d === 0).length,
       raisedBins: deltas.filter((d) => d > 0).length,
@@ -734,12 +748,31 @@
   }
 
   // ---- VoltageSetEstimator ----
-  function estimateCluster(summary, baseline, limits) {
-    if (!baseline.length) return null;
-    const sorted = baseline.slice().sort((a, b) => a.freqKhz - b.freqKhz);
-    if (sorted.some((p) => !p.exactFormulaMatch || !limits.limitsByFreqKhz.has(p.freqKhz))) {
-      return null;
+  function compareClusterEstimates(target, running) {
+    if (!target || !running || target.domain !== running.domain) return null;
+    const runningByFreq = new Map(running.bins.map((b) => [b.freqKhz, b]));
+    const deltas = [];
+    for (const bin of target.bins) {
+      const ref = runningByFreq.get(bin.freqKhz);
+      if (ref && ref.baselineMv === bin.baselineMv) deltas.push(bin.estimatedMv - ref.estimatedMv);
     }
+    return deltas.length ? summarizeDeltas(target.domain, deltas.length, deltas) : null;
+  }
+
+  function prepareClusterBaseline(points, limits) {
+    if (!limits) return [];
+    const sorted = points.filter((p) => p.domain === limits.domain).sort((a, b) => a.freqKhz - b.freqKhz);
+    const stock = [];
+    for (const point of sorted) {
+      const lim = limits.limitsByFreqKhz.get(point.freqKhz);
+      if (!point.exactFormulaMatch || !lim) return [];
+      stock.push({ point, lim });
+    }
+    return stock;
+  }
+
+  function estimateCluster(summary, stock) {
+    if (!stock.length) return null;
     let prevMv = 0;
     let hasRoundingVariance = false;
     let floorClampedBins = 0;
@@ -747,8 +780,7 @@
     let ceilingRiskBins = 0;
     let loweredBins = 0;
     const bins = [];
-    for (const point of sorted) {
-      const lim = limits.limitsByFreqKhz.get(point.freqKhz);
+    for (const { point, lim } of stock) {
       const offset = summary.predictedCxOffsetForBin(point.freqKhz, point.levelIndex);
       if (offset % 4 !== 0) hasRoundingVariance = true;
       const atStockCeiling = point.voltageMv >= lim.cxCeilMv && offset < 0;
@@ -779,7 +811,7 @@
       });
     }
     return {
-      domain: limits.domain,
+      domain: summary.cluster,
       totalBins: bins.length,
       loweredBins,
       minDeltaMv: Math.min(...bins.map((b) => b.deltaMv)),
@@ -794,10 +826,12 @@
 
   function estimateAllSets(sets, baselinePoints, limits) {
     if (!baselinePoints || !baselinePoints.length || !limits || !sets.length) return {};
+    const stock0 = prepareClusterBaseline(baselinePoints, limits.clus0);
+    const stock1 = prepareClusterBaseline(baselinePoints, limits.clus1);
     const out = {};
     for (const set of sets) {
-      const est0 = limits.clus0 ? estimateCluster(set.clus0, baselinePoints.filter((p) => p.domain === 0), limits.clus0) : null;
-      const est1 = limits.clus1 ? estimateCluster(set.clus1, baselinePoints.filter((p) => p.domain === 1), limits.clus1) : null;
+      const est0 = estimateCluster(set.clus0, stock0);
+      const est1 = estimateCluster(set.clus1, stock1);
       if (est0 || est1) {
         out[set.setId] = { setId: set.setId, clus0: est0, clus1: est1 };
       }
@@ -805,18 +839,120 @@
     return out;
   }
 
+  function inferRunningSetFromScmi(sets, scmiPoints, baselinePoints, setEstimates, cdtStatus, preferredHintSetIds = []) {
+    if (!cdtStatus || cdtStatus.key7Enabled || (cdtStatus.state !== 'EMPTY' && cdtStatus.state !== 'STOCK')) {
+      return null;
+    }
+    if (!sets || !sets.length || !scmiPoints || !scmiPoints.length || !baselinePoints || !baselinePoints.length) {
+      return null;
+    }
+    const baseByKey = new Map();
+    for (const p of baselinePoints) {
+      if (p.exactFormulaMatch) baseByKey.set(`${p.domain}:${p.freqKhz}`, p);
+    }
+    const comparableLive = scmiPoints.filter((p) => p.exactFormulaMatch && baseByKey.has(`${p.domain}:${p.freqKhz}`));
+    if (comparableLive.length < 8) return null;
+
+    const accepted = [];
+    for (const profile of sets) {
+      if (!Number.isInteger(profile.setId) || profile.setId < 1 || profile.setId > 7) continue;
+      const est = setEstimates ? setEstimates[profile.setId] : null;
+      const estByKey = new Map();
+      if (est) {
+        if (est.clus0 && est.clus0.bins) for (const b of est.clus0.bins) estByKey.set(`0:${b.freqKhz}`, b.estimatedMv);
+        if (est.clus1 && est.clus1.bins) for (const b of est.clus1.bins) estByKey.set(`1:${b.freqKhz}`, b.estimatedMv);
+      }
+      const useLimits = estByKey.size > 0 && comparableLive.every((p) => estByKey.has(`${p.domain}:${p.freqKhz}`));
+
+      let absSum = 0;
+      let maxErr = 0;
+      let maxBelow = 0;
+      let within4 = 0;
+      let count = 0;
+      for (const point of comparableLive) {
+        const key = `${point.domain}:${point.freqKhz}`;
+        let pred;
+        if (useLimits) {
+          pred = estByKey.get(key);
+        } else {
+          const base = baseByKey.get(key);
+          const offset = profile.predictedCxOffsetForBin(point.domain, point.freqKhz, point.levelIndex);
+          if (offset === null || offset === undefined) continue;
+          const raw = base.voltageMv + offset;
+          const rem = raw & 3;
+          pred = rem !== 0 ? raw + 4 - rem : raw;
+        }
+        const err = Math.abs(point.voltageMv - pred);
+        const below = pred - point.voltageMv;
+        absSum += err;
+        if (err > maxErr) maxErr = err;
+        if (below > maxBelow) maxBelow = below;
+        if (err <= 4) within4++;
+        count++;
+      }
+      if (count < 8) continue;
+      const meanErr = absSum / count;
+      const within4Ratio = within4 / count;
+      const ok = useLimits
+        ? meanErr <= 2.5 && within4Ratio >= 0.85 && maxErr <= 8
+        : meanErr <= 3.0 && within4Ratio >= 0.8 && maxBelow <= 8;
+      if (ok) {
+        accepted.push({
+          setId: profile.setId,
+          isNoOp: Boolean(profile.clus0.isNoOp && profile.clus1.isNoOp),
+          meanErr,
+          maxErr,
+        });
+      }
+    }
+    if (!accepted.length) return null;
+    accepted.sort((a, b) => a.meanErr - b.meanErr || a.maxErr - b.maxErr || a.setId - b.setId);
+    const best = accepted[0];
+    const contenders = accepted.filter((c) => c.meanErr <= best.meanErr + 0.5);
+    if (contenders.length === 1) return best.setId;
+    for (const hint of preferredHintSetIds || []) {
+      if (contenders.some((c) => c.setId === hint)) return hint;
+    }
+    if (contenders.every((c) => c.isNoOp) && contenders.some((c) => c.setId === 1)) return 1;
+    return null;
+  }
+
   // ---- BootSetStatus ----
-  function computeBootSetStatus({ firstSdamIndex = null, previousTargetIndex = null, stagedThisBootIndex = null, firmwareIndex = null }) {
+  function computeBootSetStatus({
+    firstSdamIndex = null,
+    previousTargetIndex = null,
+    stagedThisBootIndex = null,
+    firmwareIndex = null,
+    scmiInferredIndex = null,
+  }) {
     const rebootReadbackMismatch =
       previousTargetIndex !== null && firstSdamIndex !== null && previousTargetIndex !== firstSdamIndex;
+    const sdamConfirmed = firstSdamIndex !== null && firstSdamIndex >= 1 && firstSdamIndex <= 7 && !rebootReadbackMismatch;
+    const inferredFromScmi =
+      firmwareIndex === null && !sdamConfirmed && scmiInferredIndex !== null && scmiInferredIndex >= 1 && scmiInferredIndex <= 7;
+    const sdamUnappliedByFirmware =
+      firmwareIndex === null &&
+      firstSdamIndex !== null &&
+      firstSdamIndex >= 2 &&
+      firstSdamIndex <= 7 &&
+      !rebootReadbackMismatch &&
+      scmiInferredIndex === 1;
     const runningIndex =
       firmwareIndex !== null
         ? firmwareIndex
-        : firstSdamIndex !== null && firstSdamIndex >= 1 && firstSdamIndex <= 7 && !rebootReadbackMismatch
+        : sdamConfirmed
         ? firstSdamIndex
+        : scmiInferredIndex !== null && scmiInferredIndex >= 1 && scmiInferredIndex <= 7
+        ? scmiInferredIndex
         : null;
+    function isSdamResetAfterBoot(liveSdamIndex) {
+      if (firmwareIndex !== null || stagedThisBootIndex !== null || !inferredFromScmi) return false;
+      if (runningIndex === null || runningIndex < 2 || runningIndex > 7) return false;
+      return liveSdamIndex !== null && liveSdamIndex !== runningIndex;
+    }
     function pendingIndex(liveSdamIndex) {
       if (firmwareIndex !== null || liveSdamIndex === null || liveSdamIndex < 1 || liveSdamIndex > 7) return null;
+      if (isSdamResetAfterBoot(liveSdamIndex)) return null;
       if (runningIndex !== null) return liveSdamIndex !== runningIndex ? liveSdamIndex : null;
       return liveSdamIndex === stagedThisBootIndex ? liveSdamIndex : null;
     }
@@ -825,8 +961,12 @@
       previousTargetIndex,
       stagedThisBootIndex,
       firmwareIndex,
+      scmiInferredIndex,
       rebootReadbackMismatch,
+      inferredFromScmi,
+      sdamUnappliedByFirmware,
       runningIndex,
+      isSdamResetAfterBoot,
       pendingIndex,
     };
   }
@@ -914,6 +1054,150 @@
       cpu1FreqKhz: curr.cpu1FreqKhz || 0,
       gpuFreqHz: curr.gpuFreqHz || 0,
       cpuTempC: curr.cpuTempC !== undefined ? curr.cpuTempC : null,
+    };
+  }
+
+  function createQptSessionTracker(maxSamples = 600) {
+    const cap = maxSamples > 0 ? maxSamples : 0;
+    const ring = cap > 0 ? new Array(cap) : null;
+    let head = 0;
+    let count = 0;
+    let totalMs = 0;
+    let evictions = 0;
+    let zeroSocStreak = 0;
+
+    const makeMetric = () => ({ sum: 0, weight: 0 });
+    const metrics = {
+      cpuMid: makeMetric(),
+      cpuLarge: makeMetric(),
+      cpuTotal: makeMetric(),
+      gpu: makeMetric(),
+      nsp: makeMetric(),
+      cpu0Mhz: makeMetric(),
+      cpu1Mhz: makeMetric(),
+      cpuTempC: makeMetric(),
+    };
+
+    const addVal = (m, v, w) => {
+      if (v === null || v === undefined) return;
+      m.sum += v * w;
+      m.weight += w;
+    };
+    const subVal = (m, v, w) => {
+      if (v === null || v === undefined) return;
+      m.weight -= w;
+      if (m.weight <= 0) {
+        m.weight = 0;
+        m.sum = 0;
+      } else {
+        m.sum = Math.max(0, m.sum - v * w);
+      }
+    };
+    const meanOf = (m) => (m.weight > 0 ? m.sum / m.weight : null);
+
+    const addMetrics = (s) => {
+      const w = Math.max(s.dtMs || 0, 1);
+      totalMs += w;
+      addVal(metrics.cpuMid, s.cpuMidMw, w);
+      addVal(metrics.cpuLarge, s.cpuLargeMw, w);
+      addVal(metrics.cpuTotal, s.cpuTotalMw, w);
+      addVal(metrics.gpu, s.gpuMw, w);
+      addVal(metrics.nsp, s.nspMw, w);
+      addVal(metrics.cpu0Mhz, s.cpu0FreqKhz > 0 ? s.cpu0FreqKhz / 1000.0 : null, w);
+      addVal(metrics.cpu1Mhz, s.cpu1FreqKhz > 0 ? s.cpu1FreqKhz / 1000.0 : null, w);
+      addVal(metrics.cpuTempC, s.cpuTempC, w);
+    };
+
+    const subMetrics = (s) => {
+      const w = Math.max(s.dtMs || 0, 1);
+      totalMs = Math.max(0, totalMs - w);
+      subVal(metrics.cpuMid, s.cpuMidMw, w);
+      subVal(metrics.cpuLarge, s.cpuLargeMw, w);
+      subVal(metrics.cpuTotal, s.cpuTotalMw, w);
+      subVal(metrics.gpu, s.gpuMw, w);
+      subVal(metrics.nsp, s.nspMw, w);
+      subVal(metrics.cpu0Mhz, s.cpu0FreqKhz > 0 ? s.cpu0FreqKhz / 1000.0 : null, w);
+      subVal(metrics.cpu1Mhz, s.cpu1FreqKhz > 0 ? s.cpu1FreqKhz / 1000.0 : null, w);
+      subVal(metrics.cpuTempC, s.cpuTempC, w);
+    };
+
+    const clearMetrics = () => {
+      for (const m of Object.values(metrics)) {
+        m.sum = 0;
+        m.weight = 0;
+      }
+    };
+
+    const resync = () => {
+      totalMs = 0;
+      evictions = 0;
+      clearMetrics();
+      for (let i = 0; i < count; i++) {
+        addMetrics(ring[(head + i) % cap]);
+      }
+    };
+
+    const snapshot = () => {
+      if (count === 0) return null;
+      const avgCpu0MhzRaw = meanOf(metrics.cpu0Mhz);
+      const avgCpu1MhzRaw = meanOf(metrics.cpu1Mhz);
+      return {
+        sampleCount: count,
+        elapsedSec: totalMs / 1000.0,
+        avgCpuMidMw: meanOf(metrics.cpuMid),
+        avgCpuLargeMw: meanOf(metrics.cpuLarge),
+        avgCpuTotalMw: meanOf(metrics.cpuTotal),
+        avgGpuMw: meanOf(metrics.gpu),
+        avgNspMw: meanOf(metrics.nsp),
+        avgCpu0Mhz: avgCpu0MhzRaw !== null ? Math.round(avgCpu0MhzRaw) : 0,
+        avgCpu1Mhz: avgCpu1MhzRaw !== null ? Math.round(avgCpu1MhzRaw) : 0,
+        avgCpuTempC: meanOf(metrics.cpuTempC),
+      };
+    };
+
+    return {
+      add(sample) {
+        if (cap > 0) {
+          if (count >= cap) {
+            const evicted = ring[head];
+            ring[head] = sample;
+            head = (head + 1) % cap;
+            subMetrics(evicted);
+            evictions++;
+          } else {
+            ring[(head + count) % cap] = sample;
+            count++;
+          }
+          addMetrics(sample);
+          if (evictions >= cap) resync();
+        } else {
+          count++;
+          addMetrics(sample);
+        }
+        zeroSocStreak = (sample.socTotalMw || 0) <= 0.001 ? zeroSocStreak + 1 : 0;
+        return snapshot();
+      },
+      snapshot,
+      recentHistory(limit = 60) {
+        if (!ring || limit <= 0 || count === 0) return [];
+        const n = Math.min(count, limit);
+        const start = count - n;
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) out[i] = ring[(head + start + i) % cap];
+        return out;
+      },
+      isFrozen() {
+        return zeroSocStreak >= 3;
+      },
+      clear() {
+        head = 0;
+        count = 0;
+        totalMs = 0;
+        evictions = 0;
+        zeroSocStreak = 0;
+        if (ring) ring.fill(undefined);
+        clearMetrics();
+      },
     };
   }
 
@@ -1270,6 +1554,14 @@
       input.sdamCpussIndex !== null && input.sdamGlobalIndex !== null
         ? (((input.sdamCpussIndex & 0x7) << 4) | (input.sdamGlobalIndex & 0x7) | 0x88)
         : null;
+    const nibbleMatches =
+      regByte !== null &&
+      input.sdamCpussIndex !== null &&
+      input.sdamGlobalIndex !== null &&
+      ((regByte & 0x80) !== 0 || (regByte & 0x70) === 0) &&
+      ((regByte & 0x08) !== 0 || (regByte & 0x07) === 0) &&
+      ((regByte & 0x80) !== 0 ? (regByte >>> 4) & 0x7 : 0) === input.sdamCpussIndex &&
+      ((regByte & 0x08) !== 0 ? regByte & 0x7 : 0) === input.sdamGlobalIndex;
     if (regByte !== null && expectedByte !== null && regByte === expectedByte) {
       items.push({
         id: 'reg7151',
@@ -1277,6 +1569,15 @@
         status: 'PASS',
         summary: `0x${regHexClean.toUpperCase()}（与 get_overrides 完全一致）`,
         detail: `PMIC regmap ${rmNode} 寄存器 0x7151 实时字节校验匹配目标格式 (CPUSS/Global valid 位均置 1)。`,
+        blocking: false,
+      });
+    } else if (regByte !== null && nibbleMatches) {
+      items.push({
+        id: 'reg7151',
+        title: 'PMIC SDAM 寄存器 (0x7151)',
+        status: 'PASS',
+        summary: `0x${regHexClean.toUpperCase()}（已清零/未置位，与 get_overrides 一致）`,
+        detail: `PMIC regmap ${rmNode} 寄存器 0x7151 当前部分或全部 valid 位为 0（固件默认或启动后重置），与读回索引一致。`,
         blocking: false,
       });
     } else if (regByte !== null && expectedByte !== null) {
@@ -1538,9 +1839,9 @@
     lines.push(`debugfs: ${snapshot.debugfsPath || 'none'}${snapshot.debugfsPrivateNs ? ' (private-ns)' : ''}`);
     lines.push(`SDAM: ${snapshot.sdamCpussIndex ?? '?'}/${snapshot.sdamGlobalIndex ?? '?'} 0x7151=${snapshot.reg7151Hex || '--'}`);
     lines.push(
-      `开机档推定=${snapshot.bootSet.runningIndex ?? '?'} 固件锁档=${snapshot.bootSet.firmwareIndex ?? '—'} ` +
+      `开机档推定=${snapshot.bootSet.runningIndex ?? '?'}${snapshot.bootSet.inferredFromScmi ? '(SCMI实测)' : ''} 固件锁档=${snapshot.bootSet.firmwareIndex ?? '—'} ` +
         `本次首次读回=${snapshot.bootSet.firstSdamIndex ?? '?'} 上次启动写入=${snapshot.bootSet.previousTargetIndex ?? '—'} ` +
-        `当前待重启=${snapshot.pendingSetIndex ?? '—'}`
+        `SCMI核对=${snapshot.bootSet.scmiInferredIndex ?? '—'} 当前待重启=${snapshot.pendingSetIndex ?? '—'}`
     );
     lines.push('');
     lines.push('[分项检测结果]');
@@ -1673,8 +1974,8 @@
     const adjDirPath = cleanScalar(kv.ADJ_DIR);
     const regmapNode = cleanScalar(kv.REGMAP_NODE);
     const adjError = kv.ADJ_ERROR || null;
-    const sdamCpussIndex = kv.SDAM_CPUSS_IDX !== undefined ? Number.parseInt(kv.SDAM_CPUSS_IDX, 10) : null;
-    const sdamGlobalIndex = kv.SDAM_GLOBAL_IDX !== undefined ? Number.parseInt(kv.SDAM_GLOBAL_IDX, 10) : null;
+    const sdamCpussIndex = parseIntInRange(kv.SDAM_CPUSS_IDX, 0, 7);
+    const sdamGlobalIndex = parseIntInRange(kv.SDAM_GLOBAL_IDX, 0, 7);
     const reg7151Hex = kv.REG_7151 && kv.REG_7151 !== 'unavailable' ? kv.REG_7151 : null;
     const pdpCdbPath = cleanScalar(kv.PDP_CDB_PATH);
     const pdpCdbSha256 = parsePdpCdbFingerprint(kv.PDP_CDB_SHA256);
@@ -1695,12 +1996,10 @@
     const cdtBytes = reply.blocks.CDT_B64 ? base64ToBytes(reply.blocks.CDT_B64) : null;
     const cdtStatus = inspectCdt(cdtBytes);
 
-    const bootSet = computeBootSetStatus({
-      firstSdamIndex: parseIntInRange(kv.FIRST_SDAM_IDX, 0, 7),
-      previousTargetIndex: parseIntInRange(kv.PREVIOUS_TARGET_IDX, 1, 7),
-      stagedThisBootIndex: parseIntInRange(kv.STAGED_THIS_BOOT_IDX, 1, 7),
-      firmwareIndex: pdpCdb && pdpCdb.overrideSetId >= 1 && pdpCdb.overrideSetId <= 7 ? pdpCdb.overrideSetId : null,
-    });
+    const firstSdamIndex = parseIntInRange(kv.FIRST_SDAM_IDX, 0, 7);
+    const previousTargetIndex = parseIntInRange(kv.PREVIOUS_TARGET_IDX, 1, 7);
+    const stagedThisBootIndex = parseIntInRange(kv.STAGED_THIS_BOOT_IDX, 1, 7);
+    const firmwareIndex = pdpCdb && pdpCdb.overrideSetId >= 1 && pdpCdb.overrideSetId <= 7 ? pdpCdb.overrideSetId : null;
 
     const initialPoints = reply.blocks.SCMI ? parseScmiCsv(reply.blocks.SCMI, isSm8850) : [];
     const qualityReport = reply.blocks.SCMI_RECHECK
@@ -1724,12 +2023,6 @@
       : kv.BASELINE_SOURCE === 'suntuner'
       ? 'SUNTUNER'
       : 'NONE';
-
-    const activeBootSet =
-      bootSet.runningIndex !== null && pdpCdb
-        ? pdpCdb.sets.find((s) => s.setId === bootSet.runningIndex) || null
-        : null;
-    const voltageDiffRows = diffScmi(scmiPoints, baselinePoints, activeBootSet);
 
     const pdpFwPath = cleanScalar(kv.PDP_FW_PATH);
     let pdpFwError = kv.PDP_FW_ERROR || null;
@@ -1759,6 +2052,29 @@
     }
 
     const setEstimates = estimateAllSets(pdpCdb ? pdpCdb.sets : [], baselinePoints, pdpHardwareLimits);
+    const scmiHints = [previousTargetIndex, firstSdamIndex >= 1 && firstSdamIndex <= 7 ? firstSdamIndex : null].filter(
+      (x) => x !== null
+    );
+    const scmiInferredIndex = inferRunningSetFromScmi(
+      pdpCdb ? pdpCdb.sets : [],
+      scmiPoints,
+      baselinePoints,
+      setEstimates,
+      cdtStatus,
+      scmiHints
+    );
+    const bootSet = computeBootSetStatus({
+      firstSdamIndex,
+      previousTargetIndex,
+      stagedThisBootIndex,
+      firmwareIndex,
+      scmiInferredIndex,
+    });
+    const activeBootSet =
+      bootSet.runningIndex !== null && pdpCdb
+        ? pdpCdb.sets.find((s) => s.setId === bootSet.runningIndex) || null
+        : null;
+    const voltageDiffRows = diffScmi(scmiPoints, baselinePoints, activeBootSet);
     const systemProbe = parseSystemProbe(reply.blocks.PROBE, adjDirPath, regmapNode);
 
     const compatibility = evaluateCompatibility({
@@ -1837,7 +2153,12 @@
   function enrichSnapshotHelpers(snapshot) {
     const sdamIdx = snapshot.sdamCpussIndex;
     const pendingSetIndex = snapshot.bootSet.pendingIndex(sdamIdx);
+    const sdamResetAfterBoot =
+      typeof snapshot.bootSet.isSdamResetAfterBoot === 'function'
+        ? snapshot.bootSet.isSdamResetAfterBoot(sdamIdx)
+        : false;
     const pdpCdb = snapshot.pdpCdb;
+    snapshot.bootCpussIndex = snapshot.bootSet.runningIndex;
     const activeBootSet =
       snapshot.bootCpussIndex !== null && pdpCdb
         ? pdpCdb.sets.find((s) => s.setId === snapshot.bootCpussIndex) || null
@@ -1857,6 +2178,7 @@
 
     snapshot.pendingSetIndex = pendingSetIndex;
     snapshot.pendingReboot = pendingSetIndex !== null;
+    snapshot.sdamResetAfterBoot = sdamResetAfterBoot;
     snapshot.activeBootSet = activeBootSet;
     snapshot.sdamTargetSet = sdamTargetSet;
     snapshot.canWriteOverrides = canWriteOverrides;
@@ -1864,6 +2186,7 @@
     snapshot.canSaveStockBaseline = canSaveStockBaseline;
     snapshot.canSelectSet = function (setId) {
       return (
+        Number.isInteger(setId) && setId >= 1 && setId <= 7 &&
         canWriteOverrides &&
         snapshot.sdamCpussIndex !== null &&
         snapshot.sdamGlobalIndex !== null &&
@@ -1884,7 +2207,9 @@
   }
 
   function formatRange(minMv, maxMv) {
-    return minMv === maxMv ? formatSignedMv(minMv) : `${minMv} ~ ${formatSignedMv(maxMv)}`;
+    if (minMv === maxMv) return formatSignedMv(minMv);
+    const minStr = minMv > 0 ? `+${minMv}` : String(minMv);
+    return `${minStr} ~ ${formatSignedMv(maxMv)}`;
   }
 
   function formatFreqMhz(freqKhz) {
@@ -1938,11 +2263,14 @@
     evaluateQualityReport,
     diffScmi,
     summarizeByCluster,
+    compareClusterEstimates,
     estimateAllSets,
+    inferRunningSetFromScmi,
     computeBootSetStatus,
     parseQptSample,
     parseQptStreamFrame,
     computeQptDelta,
+    createQptSessionTracker,
     summarizeQptSession,
     buildSavedPowerRecord,
     serializePowerRecords,

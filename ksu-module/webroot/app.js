@@ -2,7 +2,7 @@
   'use strict';
 
   const C = window.VoltSetCore;
-  const APP_VERSION = 'v0.6.0 (KSU WebUI)';
+  const APP_VERSION = 'v0.6.2 (KSU WebUI)';
   const RESOLVE_BUNDLE =
     'MOD=/data/adb/modules/voltset; [ -r "$MOD/backend/voltset.sh" ] || MOD=/data/adb/modules_update/voltset; BUNDLE="$MOD/backend"; SH="$BUNDLE/voltset.sh"';
   const POWER_RECORDS_FILE = '/data/adb/voltset/persistent/power-records.csv';
@@ -35,6 +35,7 @@
   let execSeq = 0;
   let toastTimer = null;
   let qptTask = null;
+  const qptTracker = C.createQptSessionTracker(600);
 
   function esc(str) {
     return String(str === undefined || str === null ? '' : str)
@@ -186,11 +187,35 @@
       throw new Error('原厂基线缺少完整的 CPU 集群数据');
     }
     const estimates = C.estimateAllSets(snap.pdpCdb ? snap.pdpCdb.sets : [], points, snap.pdpHardwareLimits);
+    const scmiHints = [
+      snap.bootSet.previousTargetIndex,
+      snap.bootSet.firstSdamIndex >= 1 && snap.bootSet.firstSdamIndex <= 7 ? snap.bootSet.firstSdamIndex : null,
+    ].filter((x) => x !== null && x !== undefined);
+    const scmiInferredIndex = C.inferRunningSetFromScmi(
+      snap.pdpCdb ? snap.pdpCdb.sets : [],
+      snap.scmiPoints,
+      points,
+      estimates,
+      snap.cdtStatus,
+      scmiHints
+    );
+    const updatedBootSet = C.computeBootSetStatus({
+      firstSdamIndex: snap.bootSet.firstSdamIndex,
+      previousTargetIndex: snap.bootSet.previousTargetIndex,
+      stagedThisBootIndex: snap.bootSet.stagedThisBootIndex,
+      firmwareIndex: snap.bootSet.firmwareIndex,
+      scmiInferredIndex,
+    });
+    const activeSet =
+      updatedBootSet.runningIndex !== null && snap.pdpCdb
+        ? snap.pdpCdb.sets.find((s) => s.setId === updatedBootSet.runningIndex) || null
+        : null;
     const updated = {
       ...snap,
+      bootSet: updatedBootSet,
       baselineSource: 'VOLTSET',
       baselinePoints: points,
-      voltageDiffRows: C.diffScmi(snap.scmiPoints, points, snap.activeBootSet),
+      voltageDiffRows: C.diffScmi(snap.scmiPoints, points, activeSet),
       setEstimates: estimates,
     };
     updated.compatibility = C.evaluateCompatibility(updated);
@@ -224,7 +249,6 @@
     if (!quiet) {
       showToast(cfg.enabled ? `已开启开机自动写入：每次开机写入 Set ${cfg.targetSet}` : '已关闭开机自动写入');
     }
-    render();
   }
 
   async function refresh() {
@@ -394,12 +418,12 @@
     if (!previous) return;
     const delta = C.computeQptDelta(previous, sample);
     if (!delta) return;
-    if (state.qptIntervals.length >= 600) state.qptIntervals.shift();
+    if (state.qptIntervals.length >= 60) state.qptIntervals.shift();
     state.qptIntervals.push(delta);
     state.qptInstant = delta;
-    state.qptSession = C.summarizeQptSession(state.qptIntervals);
+    state.qptSession = qptTracker.add(delta);
     state.qptZeroStreak = (delta.socTotalMw || 0) <= 0.001 ? state.qptZeroStreak + 1 : 0;
-    state.qptError = state.qptZeroStreak >= 3 ? 'QPT 硬件计数器未增长（当前固件可能未启用实时功耗遥测）' : null;
+    state.qptError = qptTracker.isFrozen() ? 'QPT 硬件计数器未增长（当前固件可能未启用实时功耗遥测）' : null;
     updateQptDisplay();
   }
 
@@ -419,6 +443,7 @@
   function resetQptSession() {
     state.qptLastSample = null;
     state.qptIntervals = [];
+    qptTracker.clear();
     state.qptInstant = null;
     state.qptSession = null;
     state.qptError = null;
@@ -452,33 +477,44 @@
     if (backdrop) backdrop.classList.remove('open');
   }
 
+  function renderSetSwitchPreview(target, running) {
+    if (!target || !running || target.setId === running.setId) return '';
+    const rows = [C.compareClusterEstimates(target.clus0, running.clus0), C.compareClusterEstimates(target.clus1, running.clus1)]
+      .filter(Boolean)
+      .map((s) => `<div class="tnum">${s.domain === 0 ? '小核' : '大核'} ${esc(C.formatRange(s.minDeltaMv, s.maxDeltaMv))} · 降低 ${s.loweredBins} / 持平 ${s.unchangedBins} / 升高 ${s.raisedBins} 个频点</div>`);
+    if (!rows.length) return '';
+    return `<div class="subbox"><div class="label-xs">相对本次开机 Set ${running.setId} 的同频 CX 变化（估算）</div>${rows.join('')}</div>`;
+  }
+
   function openApplyModal(setId) {
     const snap = state.snapshot;
-    if (!snap || !snap.canSelectSet(setId)) return;
-    const target = snap.pdpCdb.sets.find((s) => s.setId === setId);
-    if (!target) return;
-    const globalIdx = snap.sdamGlobalIndex ?? 1;
-    const rawDec = (target.setId << 4) | globalIdx;
+    if (!snap || state.loading || state.busyAction || state.error || !snap.canSelectSet(setId)) return;
+    const target = snap.pdpCdb?.sets.find((s) => s.setId === setId);
+    if (!target && setId !== 1) return;
+    const globalIdx = snap.sdamGlobalIndex;
+    const rawDec = (setId << 4) | globalIdx;
     const targetHex = `0x${(rawDec | 0x88).toString(16).toUpperCase().padStart(2, '0')}`;
     const currentHex = snap.reg7151Hex ? `0x${snap.reg7151Hex.toUpperCase()}` : '--';
-    const est = snap.setEstimates ? snap.setEstimates[target.setId] : null;
+    const est = snap.setEstimates?.[setId];
     const estLine =
       est && (est.clus0 || est.clus1)
-        ? `<div class="good-text title-sm tnum">本机预计实降：小核 ${
+        ? `<div class="title-sm tnum">相对 Set 1 的 CX 估算：小核 ${
             est.clus0 ? C.formatRange(est.clus0.minDeltaMv, est.clus0.maxDeltaMv) : '--'
           } · 大核 ${est.clus1 ? C.formatRange(est.clus1.minDeltaMv, est.clus1.maxDeltaMv) : '--'}</div>`
         : '';
 
     const warnHtml =
-      snap.cdtStatus.key7Enabled || target.isAggressive
+      snap.cdtStatus.key7Enabled || target?.isAggressive
         ? `<div class="banner danger">
             ${
               snap.cdtStatus.key7Enabled
-                ? `<div><strong>高风险：</strong>CDT Key 7 当前处于开启状态，会与 Set ${target.setId} 叠加降压，存在不开机/崩溃风险！</div>`
+                ? (setId === 1
+                  ? '<div>CDT Key 7 已开启。恢复 Set 1 只会重置 OEM 档位。</div>'
+                  : `<div>CDT Key 7 已开启，可能与 Set ${setId} 叠加降压。上面的估算仅覆盖 OEM 档位。</div>`)
                 : ''
             }
             ${
-              target.isAggressive
+              target?.isAggressive
                 ? `<div>激进提示：Set ${target.setId} 最大 CX 降压达到 ${Math.min(
                     target.clus0.minCxMv,
                     target.clus1.minCxMv
@@ -488,16 +524,20 @@
           </div>`
         : '';
 
-    const modal = document.getElementById('modalContent');
-    modal.innerHTML = `
-      <div class="title-md">确认写入 Set ${target.setId}</div>
-      <div class="tnum">即将向 qcom_voltage_adj 写入十进制 ${rawDec}（CPUSS=${target.setId}, Global=${globalIdx}），PMK8850 SDAM2 寄存器 0x7151 将从 ${esc(currentHex)} 变为 ${esc(targetHex)}。</div>
-      <div class="subbox">
+    const rules = target
+      ? `<div class="subbox">
         <div class="label-xs">表定偏移（pdp_cdb）</div>
         <div class="tnum" style="font-size:13px">小核 PDP0：CX ${esc(C.formatRange(target.clus0.minCxMv, target.clus0.maxCxMv))}，MX ${esc(C.formatRange(target.clus0.minMxMv, target.clus0.maxMxMv))}</div>
         <div class="tnum" style="font-size:13px">大核 PDP1：CX ${esc(C.formatRange(target.clus1.minCxMv, target.clus1.maxCxMv))}，MX ${esc(C.formatRange(target.clus1.minMxMv, target.clus1.maxMxMv))}</div>
         ${estLine}
-      </div>
+      </div>`
+      : '<div class="muted">未读到固件档位表，可恢复默认 CPU 档位 Set 1。</div>';
+    const modal = document.getElementById('modalContent');
+    modal.innerHTML = `
+      <div class="title-md">确认写入 Set ${setId}</div>
+      <div class="tnum">CPU 目标为 Set ${setId}，Global 保持 ${globalIdx}。SDAM2 0x7151 将从 ${esc(currentHex)} 变为 ${esc(targetHex)}。</div>
+      ${rules}
+      ${renderSetSwitchPreview(est, snap.setEstimates?.[snap.bootCpussIndex])}
       ${warnHtml}
       <div class="muted">注意：SDAM2 在正常重启与断电前都会保持，且 XBL 无死机看门狗自动回退；若新档位不稳定无法进系统，需长按电源硬重启或通过 9008/已备份方式排查。</div>
       <div class="row-between" style="justify-content:flex-end">
@@ -509,26 +549,33 @@
     document.getElementById('modalCancel').onclick = closeModal;
     document.getElementById('modalConfirm').onclick = async () => {
       closeModal();
-      await confirmApplySet(target.setId);
+      await confirmApplySet(snap, setId);
     };
   }
 
-  async function confirmApplySet(targetSetId) {
-    const snap = state.snapshot;
-    if (!snap || snap.loading || state.busyAction) return;
+  async function confirmApplySet(snap, targetSetId) {
+    if (snap !== state.snapshot || state.loading || state.busyAction || state.error || !snap.canSelectSet(targetSetId)) {
+      showToast('设备状态已变化，请重新确认档位');
+      return;
+    }
     state.busyAction = `正在写入 Set ${targetSetId}…`;
     render();
     try {
-      const out = await runBackendSmall([
+      const args = [
         'set_override',
         snap.bootId,
         targetSetId,
         snap.sdamCpussIndex,
         snap.sdamGlobalIndex,
-      ]);
+      ];
+      if (targetSetId !== 1 && snap.pdpCdbSha256) args.push(snap.pdpCdbSha256);
+      const out = await runBackendSmall(args);
       const kv = C.parseBackendOutput(out).values;
-      const newCpuss = Number.parseInt(kv.SDAM_CPUSS_IDX, 10);
-      const newGlobal = Number.parseInt(kv.SDAM_GLOBAL_IDX, 10);
+      if (kv.SDAM_CPUSS_IDX !== String(targetSetId) || kv.SDAM_GLOBAL_IDX !== String(snap.sdamGlobalIndex)) {
+        throw new Error('写后读数与确认的 CPU / Global 档位不符，请刷新核对');
+      }
+      const newCpuss = targetSetId;
+      const newGlobal = snap.sdamGlobalIndex;
       const newReg = kv.REG_7151 && kv.REG_7151 !== 'unavailable' ? kv.REG_7151 : null;
       const updated = {
         ...snap,
@@ -537,6 +584,7 @@
           previousTargetIndex: snap.bootSet.previousTargetIndex,
           stagedThisBootIndex: newCpuss,
           firmwareIndex: snap.bootSet.firmwareIndex,
+          scmiInferredIndex: snap.bootSet.scmiInferredIndex ?? null,
         }),
         sdamCpussIndex: newCpuss,
         sdamGlobalIndex: newGlobal,
@@ -549,13 +597,18 @@
         try {
           await saveAutoRestoreConfig(false, state.autoRestore.targetSet, true);
           syncNote = '（已同时关闭开机自动写入）';
-        } catch (_) {}
+        } catch (error) {
+          syncNote = `；关闭开机自动写入失败：${error.message}。请核对开机配置。`;
+        }
       } else if (newCpuss >= 2 && newCpuss <= 7 && state.autoRestore.enabled &&
+          state.autoRestore.targetSet !== newCpuss &&
           state.autoRestore.pdpCdbSha256 && state.autoRestore.pdpCdbSha256 === snap.pdpCdbSha256) {
         try {
           await saveAutoRestoreConfig(true, newCpuss, true);
           syncNote = `（开机自动写入已同步为 Set ${newCpuss}）`;
-        } catch (_) {}
+        } catch (error) {
+          syncNote = `；同步开机目标失败：${error.message}。请核对开机配置。`;
+        }
       }
       showToast((state.snapshot.pendingReboot ? `已写入 Set ${newCpuss}，下次开机核对` : `SDAM 已读回 Set ${newCpuss}`) + syncNote);
     } catch (e) {
@@ -568,7 +621,7 @@
 
   function openRebootModal() {
     const snap = state.snapshot;
-    if (!snap || !snap.pendingReboot) return;
+    if (!snap || state.loading || state.busyAction || state.error || !snap.pendingReboot) return;
     const modal = document.getElementById('modalContent');
     modal.innerHTML = `
       <div class="title-md">确认立即重启？</div>
@@ -582,6 +635,10 @@
     document.getElementById('modalCancel').onclick = closeModal;
     document.getElementById('modalConfirm').onclick = async () => {
       closeModal();
+      if (snap !== state.snapshot || state.loading || state.busyAction || state.error || !snap.pendingReboot) {
+        showToast('设备状态已变化，请重新确认重启');
+        return;
+      }
       state.busyAction = '正在请求重启…';
       render();
       try {
@@ -614,14 +671,17 @@
   }
 
   // ---- Rendering ----
-  function renderHeroSetsCard(snap, controlsEnabled) {
+  function renderHeroSetsCard(snap, controlsEnabled, meas0, meas1) {
     const running = snap.bootCpussIndex;
     const sdamIdx = snap.sdamCpussIndex;
+    const sdamLabel = sdamIdx === null || sdamIdx === undefined ? '--' : sdamIdx === 0 ? '索引 0' : `Set ${sdamIdx}`;
     const regStr = snap.reg7151Hex ? `0x${snap.reg7151Hex.toUpperCase()}` : '--';
     const liveTitle = running !== null ? `Set ${running}` : snap.bootSet.rebootReadbackMismatch ? '待刷新' : '未确认';
     let liveDetail = '读取固件或开机首次记录中';
-    if (snap.bootSet.firmwareIndex !== null) liveDetail = 'pdp_cdb 强制覆盖生效中';
+    if (snap.bootSet.firmwareIndex != null) liveDetail = 'pdp_cdb 强制覆盖生效中';
+    else if (snap.bootSet.inferredFromScmi) liveDetail = 'SCMI 实测确认';
     else if (running !== null) liveDetail = '由本次开机首次 SDAM 读回推定';
+    else if (snap.bootSet.firstSdamIndex === 0 && snap.bootSet.previousTargetIndex == null) liveDetail = 'SDAM 初始索引 0';
     else if (snap.bootSet.rebootReadbackMismatch) liveDetail = '重启后 SDAM 与上次写入不一致';
 
     const cdtChip = snap.cdtStatus.key7Enabled
@@ -639,6 +699,53 @@
             <div style="margin-top:4px">${esc(snap.cdtStatus.detail)}</div>
           </div>`
         : '';
+
+    const prevTarget = snap.bootSet.previousTargetIndex;
+    const firstRead = snap.bootSet.firstSdamIndex;
+    let readbackNotice = '';
+    if (snap.sdamResetAfterBoot && running !== null) {
+      const liveLabel = sdamIdx === 0 ? '索引 0' : `Set ${sdamIdx}`;
+      const rearmBtn =
+        snap.activeBootSet
+          ? `<div class="row" style="margin-top:8px"><button type="button" class="primary" id="rearmBootSetBtn" ${
+              controlsEnabled && snap.canSelectSet(running) ? '' : 'disabled'
+            }>立即补写 Set ${running}（防掉档）</button></div>`
+          : '';
+      readbackNotice = `<div class="banner warn">
+        <strong>Set ${running} 降压已生效，但 SDAM2 已被重置</strong>
+        <div style="margin-top:4px">本次开机 SCMI 实测已按 Set ${running} 运行，但 SDAM2 当前读回为 ${liveLabel}；直接再次重启会掉档。建议补写并开启下方「开机自动补写」。</div>
+        ${rearmBtn}
+      </div>`;
+    } else if (snap.bootSet.sdamUnappliedByFirmware) {
+      readbackNotice = `<div class="banner warn">注意：SDAM 读回 Set ${firstRead}，但 SCMI 实测电压与原厂 Set 1 一致，本机固件可能未应用 SDAM 档位。</div>`;
+    } else if (prevTarget != null && firstRead != null) {
+      if (snap.bootSet.rebootReadbackMismatch) {
+        const observed = firstRead === 0 ? '索引 0' : `Set ${firstRead}`;
+        if (snap.bootSet.inferredFromScmi && running !== null && running >= 2 && running <= 7 && sdamIdx === running) {
+          readbackNotice = `<div class="good-text" style="font-size:12px">SCMI 实测 Set ${running} 已生效 · SDAM2 已补写保持 Set ${sdamIdx}</div>`;
+        } else if (snap.bootSet.inferredFromScmi && running === 1) {
+          readbackNotice = `<div class="banner warn">重启后已掉档：上次写入 Set ${prevTarget}，本次开机 SDAM（${observed}）与 SCMI 实测均回落至 Set 1。可开启下方「开机自动补写」防掉档。</div>`;
+        } else {
+          readbackNotice = `<div class="banner warn">重启后读回不一致。上次写入 Set ${prevTarget}，本次首次读回 ${observed}。若有原厂基线，将通过 SCMI 实测核对实际生效档位。</div>`;
+        }
+      } else {
+        readbackNotice = `<div class="good-text" style="font-size:12px">重启后 SDAM 读回与上次写入一致 · Set ${firstRead}</div>`;
+      }
+    }
+
+    const hasMeasured = (meas0 && meas0.minDeltaMv !== null) || (meas1 && meas1.minDeltaMv !== null);
+    let measuredBox = '';
+    if (hasMeasured) {
+      const hasLowered = (meas0 && meas0.loweredBins > 0) || (meas1 && meas1.loweredBins > 0);
+      const lines = [];
+      if (meas0 && meas0.minDeltaMv !== null) {
+        lines.push(`<div class="tnum" style="font-size:12px">小核 PDP0：${esc(C.formatRange(meas0.minDeltaMv, meas0.maxDeltaMv))}（降压 ${meas0.loweredBins}/${meas0.totalBins} 档）</div>`);
+      }
+      if (meas1 && meas1.minDeltaMv !== null) {
+        lines.push(`<div class="tnum" style="font-size:12px">大核 PDP1：${esc(C.formatRange(meas1.minDeltaMv, meas1.maxDeltaMv))}（降压 ${meas1.loweredBins}/${meas1.totalBins} 档）</div>`);
+      }
+      measuredBox = `<div class="${hasLowered ? 'banner good' : 'subbox'}"><div class="label-xs" style="font-weight:600">本机实测 SCMI 降幅</div>${lines.join('')}</div>`;
+    }
 
     const pendingBanner = snap.pendingReboot
       ? `<div class="banner warn">
@@ -692,14 +799,35 @@
           </div>
           <div class="subbox">
             <div class="label-xs">SDAM2 设定 (0x7151)</div>
-            <div class="val-lg tnum">${sdamIdx !== null ? `Set ${sdamIdx}` : '--'}</div>
+            <div class="val-lg tnum">${esc(sdamLabel)}</div>
             <div class="label-xs tnum">${esc(regStr)} · Global ${snap.sdamGlobalIndex ?? '--'}</div>
           </div>
         </div>
+        ${readbackNotice}
+        ${measuredBox}
         ${pendingBanner}
         ${resetBtn ? `<div class="row">${resetBtn}</div>` : ''}
       </div>
     `;
+  }
+
+  function formatEstimateMicroNote(estimate) {
+    const hasRoundingLoss = (estimate.bins || []).some(
+      (b) => !b.clampedByFloor && !b.clampedByMonotonicity && b.deltaMv !== b.cdbOffsetMv
+    );
+    const notes = [];
+    if (estimate.loweredBins > 0 && estimate.loweredBins < estimate.totalBins) {
+      notes.push(`降压 ${estimate.loweredBins}/${estimate.totalBins} 档`);
+    }
+    if (estimate.floorClampedBins > 0) notes.push(`${estimate.floorClampedBins} 档触及下限`);
+    if (estimate.monotonicityClampedBins > 0) notes.push(`${estimate.monotonicityClampedBins} 档受单调限位`);
+    if (estimate.ceilingRiskBins > 0) notes.push(`${estimate.ceilingRiskBins} 档原厂顶上限`);
+    if (notes.length) return notes.join(' · ');
+    if (estimate.loweredBins === estimate.totalBins && !hasRoundingLoss) return `全 ${estimate.totalBins} 档按表定生效`;
+    if (estimate.loweredBins === estimate.totalBins) return `全 ${estimate.totalBins} 档降压 · 4mV 步进收敛`;
+    if ((estimate.bins || []).some((b) => b.cdbOffsetMv < 0)) return `降压 0/${estimate.totalBins} 档 · 4mV 步进收敛`;
+    if (estimate.maxDeltaMv > 0) return `无降压频点（共 ${estimate.totalBins} 档）`;
+    return `保持原厂（共 ${estimate.totalBins} 档）`;
   }
 
   function renderClusterSummary(title, summary, measured, estimate) {
@@ -715,11 +843,7 @@
     }
     if (estimate) {
       const prefix = estimate.hasRoundingVariance || estimate.ceilingRiskBins > 0 ? '预计约' : '预计';
-      const notes = [];
-      if (estimate.floorClampedBins > 0) notes.push(`${estimate.floorClampedBins} 档触及下限`);
-      if (estimate.monotonicityClampedBins > 0) notes.push(`${estimate.monotonicityClampedBins} 档受单调限位`);
-      if (estimate.ceilingRiskBins > 0) notes.push(`${estimate.ceilingRiskBins} 档原厂顶上限`);
-      const micro = notes.length ? notes.join(' · ') : estimate.minDeltaMv < 0 ? `全 ${estimate.totalBins} 档按表定生效` : `保持原厂（共 ${estimate.totalBins} 档）`;
+      const micro = formatEstimateMicroNote(estimate);
       return `
         <div class="subbox">
           <div class="label-xs">${title}</div>
@@ -820,8 +944,8 @@
       <div class="card">
         <div class="row-between">
           <div>
-            <div class="title-sm">每次开机自动写入 Set（boot-completed）</div>
-            <div class="muted" style="font-size:12px">针对断电或部分机型系统重置 SDAM2 导致的掉档</div>
+            <div class="title-sm">每次开机自动补写 Set（开机 + 延迟复检）</div>
+            <div class="muted" style="font-size:12px">针对红米/小米等机型重启或断电后重置 SDAM2 导致的掉档（兼容 KSU/APatch/Magisk）</div>
           </div>
           ${chipHtml}
         </div>
@@ -845,19 +969,32 @@
   }
 
   function renderSetsTab(snap, controlsEnabled) {
-    const out = [renderHeroSetsCard(snap, controlsEnabled), renderAutoRestoreCard(snap, controlsEnabled)];
+    const meas0 = snap.voltageDiffRows && snap.voltageDiffRows.length ? C.summarizeByCluster(snap.voltageDiffRows, 0) : null;
+    const meas1 = snap.voltageDiffRows && snap.voltageDiffRows.length ? C.summarizeByCluster(snap.voltageDiffRows, 1) : null;
+    const out = [renderHeroSetsCard(snap, controlsEnabled, meas0, meas1), renderAutoRestoreCard(snap, controlsEnabled)];
+    const cdbOverride = snap.pdpCdb ? snap.pdpCdb.overrideSetId : null;
+    if (cdbOverride != null && cdbOverride !== 0) {
+      out.push(
+        `<div class="card warn-box"><div class="title-sm">固件 pdp_cdb 已强制锁定 Set ${cdbOverride}</div><div style="font-size:13px">检测到 OEM_VOLTAGE_ADJUSTMENTS_SET_OVERRIDE = ${cdbOverride}（非 0），固件会优先使用该档位而非 SDAM 0x7151。</div></div>`
+      );
+    }
+    if (snap.adjAvailable === false) {
+      out.push(
+        `<div class="card warn-box"><div class="title-sm">未检测到 qcom_voltage_adj 内核接口</div><div style="font-size:13px">${esc(snap.adjError || '当前内核 debugfs 未暴露 qcom_voltage_adj，仅可查看 pdp_cdb 与 SCMI 只读信息。')}</div></div>`
+      );
+    }
     if (snap.pdpCdbError && !snap.pdpCdb) {
       out.push(`<div class="card warn-box"><div class="title-sm">无法解析 pdp_cdb 固件档位</div><div style="font-size:13px">${esc(snap.pdpCdbError)}</div></div>`);
     }
     const sets = snap.pdpCdb ? snap.pdpCdb.sets : [];
-    const meas0 = snap.voltageDiffRows.length ? C.summarizeByCluster(snap.voltageDiffRows, 0) : null;
-    const meas1 = snap.voltageDiffRows.length ? C.summarizeByCluster(snap.voltageDiffRows, 1) : null;
 
     for (const p of sets) {
       const bootLabel =
         p.setId === snap.bootCpussIndex
-          ? snap.bootSet.firmwareIndex !== null
+          ? snap.bootSet.firmwareIndex != null
             ? '固件锁定'
+            : snap.bootSet.inferredFromScmi
+            ? 'SCMI 实测生效'
             : '本次开机推定'
           : null;
       const isSdam = p.setId === snap.sdamCpussIndex;
@@ -900,6 +1037,7 @@
               ? `<details class="set-details" data-set-id="${p.setId}" ${openAttr}>
                   <summary>查看 pdp_cdb ${totalEntries > 0 ? `分频规则 ${totalEntries} 条` : '规则明细'}</summary>
                   <div class="detail-list">
+                    ${renderSetSwitchPreview(est, snap.setEstimates?.[snap.bootCpussIndex])}
                     ${renderClusterDetailBlock('小核 PDP0 明细', p.clus0, est ? est.clus0 : null)}
                     ${renderClusterDetailBlock('大核 PDP1 明细', p.clus1, est ? est.clus1 : null)}
                   </div>
@@ -1157,8 +1295,10 @@
         : '<span class="chip warn">暂无原厂基线</span>';
 
     const bootText =
-      snap.bootSet.firmwareIndex !== null
+      snap.bootSet.firmwareIndex != null
         ? `固件锁定 Set ${snap.bootSet.firmwareIndex}`
+        : snap.bootSet.inferredFromScmi && snap.bootCpussIndex !== null
+        ? `本次开机 Set ${snap.bootCpussIndex}（SCMI 实测确认）`
         : snap.bootCpussIndex !== null
         ? `本次开机推定 Set ${snap.bootCpussIndex}`
         : '本次开机档待确认';
@@ -1459,6 +1599,10 @@
     if (revertBtn && snap && snap.bootCpussIndex !== null) {
       revertBtn.onclick = () => openApplyModal(snap.bootCpussIndex);
     }
+    const rearmBtn = document.getElementById('rearmBootSetBtn');
+    if (rearmBtn && snap && snap.bootCpussIndex !== null) {
+      rearmBtn.onclick = () => openApplyModal(snap.bootCpussIndex);
+    }
     const resetBtn = document.getElementById('resetSet1Btn');
     if (resetBtn) resetBtn.onclick = () => openApplyModal(1);
 
@@ -1468,28 +1612,45 @@
     const arSel = document.getElementById('autoRestoreSelect');
     if (arSel) {
       arSel.onchange = async () => {
+        if (state.loading || state.busyAction || state.error) {
+          render();
+          return;
+        }
         const chosen = Number.parseInt(arSel.value, 10);
         if (!(chosen >= 2 && chosen <= 7)) return;
+        if (!state.autoRestore.enabled) {
+          state.autoRestore = { enabled: false, targetSet: chosen, pdpCdbSha256: null };
+          return;
+        }
+        if (chosen === state.autoRestore.targetSet) return;
+        state.busyAction = `正在更新开机目标为 Set ${chosen}…`;
+        render();
         try {
-          if (state.autoRestore.enabled) {
-            await saveAutoRestoreConfig(true, chosen);
-          } else {
-            state.autoRestore = { enabled: false, targetSet: chosen, pdpCdbSha256: null };
-          }
+          await saveAutoRestoreConfig(true, chosen);
         } catch (e) {
           showToast(e.message || '保存配置失败');
+        } finally {
+          state.busyAction = null;
+          render();
         }
       };
     }
     const arBtn = document.getElementById('autoRestoreToggleBtn');
     if (arBtn) {
       arBtn.onclick = async () => {
+        if (state.loading || state.busyAction || state.error) return;
+        const nextEnabled = !state.autoRestore.enabled;
         const selVal = arSel ? Number.parseInt(arSel.value, 10) : state.autoRestore.targetSet;
         const target = selVal >= 2 && selVal <= 7 ? selVal : state.autoRestore.targetSet || 2;
+        state.busyAction = nextEnabled ? '正在开启开机自动写入…' : '正在关闭开机自动写入…';
+        render();
         try {
-          await saveAutoRestoreConfig(!state.autoRestore.enabled, target);
+          await saveAutoRestoreConfig(nextEnabled, target);
         } catch (e) {
           showToast(e.message || '更新开机自动写失败');
+        } finally {
+          state.busyAction = null;
+          render();
         }
       };
     }
@@ -1544,7 +1705,9 @@
           `读表来源：${snap.scmiSource === 'ENERGY_MODEL' ? 'debugfs/energy_model 零模块' : 'qcom-scmi-ro.ko'}`,
         ];
         if (snap.bootCpussIndex !== null) {
-          lines.push(`开机档位 Set ${snap.bootCpussIndex}（${snap.bootSet.firmwareIndex === null ? '推定' : '固件锁定'}）`);
+          const bootSrc =
+            snap.bootSet.firmwareIndex != null ? '固件锁定' : snap.bootSet.inferredFromScmi ? 'SCMI 实测确认' : '推定';
+          lines.push(`开机档位 Set ${snap.bootCpussIndex}（${bootSrc}）`);
         }
         for (const cl of qr.clusters) {
           lines.push('', `PDP${cl.domain} · ${cl.score} 分 · C=${cl.coefficient}`);

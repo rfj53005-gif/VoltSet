@@ -1,5 +1,7 @@
 package io.voltset.sm8850.core
 
+import io.voltset.sm8850.ui.formatEstimateMicroNote
+import io.voltset.sm8850.ui.formatRange
 import java.io.ByteArrayOutputStream
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -145,6 +147,94 @@ class PdpFirmwareEstimatorTest {
         assertEquals(listOf(0, -4, -4, -16), est.bins.map { it.deltaMv })
         assertEquals(-16, est.minDeltaMv)
         assertEquals(0, est.maxDeltaMv)
+        assertEquals("降压 3/4 档 · 2 档触及下限 · 1 档受单调限位 · 1 档原厂顶上限", formatEstimateMicroNote(est))
+    }
+
+    @Test
+    fun formatRangeAndMicroNoteAccuratelyReflectPositiveAndRoundedDeltas() {
+        assertEquals("+4 ~ +20 mV", formatRange(4, 20))
+        assertEquals("-20 ~ -4 mV", formatRange(-20, -4))
+        assertEquals("-4 ~ +8 mV", formatRange(-4, 8))
+        assertEquals("0 ~ +20 mV", formatRange(0, 20))
+        assertEquals("+4 mV", formatRange(4, 4))
+        assertEquals("0 mV", formatRange(0, 0))
+
+        val roundedBin = BinVoltageEstimate(
+            freqKhz = 384_000L,
+            baselineMv = 488,
+            estimatedMv = 484,
+            deltaMv = -4,
+            cdbOffsetMv = -6,
+            floorMv = 480,
+            ceilMv = 616,
+            clampedByFloor = false,
+            clampedByMonotonicity = false,
+            atStockCeiling = false,
+        )
+        val allRounded = ClusterSetEstimate(
+            domain = 0,
+            totalBins = 2,
+            loweredBins = 2,
+            minDeltaMv = -4,
+            maxDeltaMv = -4,
+            floorClampedBins = 0,
+            monotonicityClampedBins = 0,
+            ceilingRiskBins = 0,
+            hasRoundingVariance = true,
+            bins = listOf(roundedBin, roundedBin.copy(freqKhz = 537_600L)),
+        )
+        assertEquals("全 2 档降压 · 4mV 步进收敛", formatEstimateMicroNote(allRounded))
+
+        val zeroedBin = roundedBin.copy(estimatedMv = 488, deltaMv = 0, cdbOffsetMv = -2)
+        val noneLowered = allRounded.copy(
+            loweredBins = 0,
+            minDeltaMv = 0,
+            maxDeltaMv = 0,
+            bins = listOf(zeroedBin, zeroedBin.copy(freqKhz = 537_600L)),
+        )
+        assertEquals("降压 0/2 档 · 4mV 步进收敛", formatEstimateMicroNote(noneLowered))
+    }
+
+    @Test
+    fun cdtInspectorRejectsOverlappingOffsetUnknownVersionAndPreservesNonZeroKey7() {
+        fun makeCdt(off0: Int, size0: Int, version: Int, pairs: List<Pair<Int, Int>>): ByteArray {
+            val buf = ByteArray(64)
+            buf[0] = 'C'.code.toByte()
+            buf[1] = 'D'.code.toByte()
+            buf[2] = 'T'.code.toByte()
+            buf[3] = 0
+            putU16Le(buf, 14, off0)
+            putU16Le(buf, 16, size0)
+            buf[off0] = version.toByte()
+            val hdrLen = when (version) {
+                3 -> 6
+                6 -> 10
+                else -> 7
+            }
+            if (size0 >= hdrLen) {
+                buf[off0 + hdrLen - 1] = pairs.size.toByte()
+                for ((idx, pair) in pairs.withIndex()) {
+                    buf[off0 + hdrLen + idx * 2] = pair.first.toByte()
+                    buf[off0 + hdrLen + idx * 2 + 1] = pair.second.toByte()
+                }
+            }
+            return buf
+        }
+
+        // Overlapping offset (< 18) must be rejected as CORRUPT.
+        assertEquals(CdtState.CORRUPT, CdtInspector.inspect(makeCdt(14, 10, 6, emptyList())).state)
+        // Unsupported versions (2, 7) must be rejected as CORRUPT, never STOCK.
+        assertEquals(CdtState.CORRUPT, CdtInspector.inspect(makeCdt(18, 12, 2, emptyList())).state)
+        assertEquals(CdtState.CORRUPT, CdtInspector.inspect(makeCdt(18, 12, 7, emptyList())).state)
+        // Duplicate Key 7 where first is nonzero and second is zero must remain SLT_ENABLED.
+        val dup = CdtInspector.inspect(makeCdt(18, 14, 6, listOf(7 to 1, 7 to 0)))
+        assertEquals(CdtState.SLT_ENABLED, dup.state)
+        assertTrue(dup.key7Enabled)
+        assertEquals(1, dup.key7Value)
+        // Valid 9-byte abbreviated v6 remains STOCK.
+        val stockV6 = CdtInspector.inspect(makeCdt(18, 9, 6, emptyList()))
+        assertEquals(CdtState.STOCK, stockV6.state)
+        assertFalse(stockV6.key7Enabled)
     }
 
     @Test
@@ -192,6 +282,88 @@ class PdpFirmwareEstimatorTest {
         assertEquals(2, s6c1.floorClampedBins)
         assertEquals(0, s6c1.bins.first { it.freqKhz == 768_000L }.deltaMv)
         assertEquals(-12, s6c1.bins.first { it.freqKhz == 883_200L }.deltaMv)
+
+        // SCMI inference across real Xiaomi 17 Pro Set profiles (with & without pdp limits,
+        // CPRH ±4 mV cold-boot drift, Set 2 vs Set 4 CX tie-break, and CDT Key 7 block).
+        val stockCdt = CdtStatus(CdtState.EMPTY, null, null, emptyList(), "empty")
+        val sltCdt = CdtStatus(CdtState.SLT_ENABLED, 6, 1, listOf(7 to 1), "slt")
+        val corruptCdt = CdtStatus(CdtState.CORRUPT, 99, null, emptyList(), "corrupt")
+
+        fun simulateMeasured(setId: Int, driftSeed: Int = 0): List<ScmiPoint> {
+            val est = estimates.getValue(setId)
+            val estByKey = buildMap {
+                est.clus0!!.bins.forEach { put(0 to it.freqKhz, it.estimatedMv) }
+                est.clus1!!.bins.forEach { put(1 to it.freqKhz, it.estimatedMv) }
+            }
+            return baseline.mapIndexed { i, p ->
+                val drift = if (driftSeed != 0 && (i + driftSeed) % 7 == 0) {
+                    if (i % 2 == 0) 4 else -4
+                } else {
+                    0
+                }
+                p.copy(voltageMv = estByKey.getValue(p.domain to p.freqKhz) + drift)
+            }
+        }
+
+        // Exact & drifted Set 6 inference works both with and without pdpHardwareLimits.
+        val liveSet6 = simulateMeasured(6, driftSeed = 1)
+        assertEquals(
+            6,
+            VoltageSetEstimator.inferRunningSetFromScmi(cdb.sets, liveSet6, baseline, estimates, stockCdt),
+        )
+        assertEquals(
+            6,
+            VoltageSetEstimator.inferRunningSetFromScmi(cdb.sets, liveSet6, baseline, emptyMap(), stockCdt),
+        )
+
+        // Set 2 and Set 4 have identical CX (-12 mV) and only differ in MX: requires hint, otherwise null.
+        val liveSet2 = simulateMeasured(2, driftSeed = 2)
+        assertNull(VoltageSetEstimator.inferRunningSetFromScmi(cdb.sets, liveSet2, baseline, estimates, stockCdt))
+        assertEquals(
+            2,
+            VoltageSetEstimator.inferRunningSetFromScmi(cdb.sets, liveSet2, baseline, estimates, stockCdt, listOf(2)),
+        )
+        assertEquals(
+            4,
+            VoltageSetEstimator.inferRunningSetFromScmi(cdb.sets, liveSet2, baseline, estimates, stockCdt, listOf(4)),
+        )
+
+        // Must refuse inference when CDT Key 7 is active or CDT is unverified/corrupt.
+        assertNull(VoltageSetEstimator.inferRunningSetFromScmi(cdb.sets, liveSet6, baseline, estimates, sltCdt))
+        assertNull(VoltageSetEstimator.inferRunningSetFromScmi(cdb.sets, liveSet6, baseline, estimates, corruptCdt))
+    }
+
+    @Test
+    fun inferRunningSetFromScmiWorksSyntheticallyWithoutLocalFirmwareDumps() {
+        val stockCdt = CdtStatus(CdtState.STOCK, 6, 0, emptyList(), "stock")
+        val sltCdt = CdtStatus(CdtState.SLT_ENABLED, 6, 1, listOf(7 to 1), "slt")
+        val base = (0 until 10).map { i ->
+            scmiPoint(domain = if (i < 5) 0 else 1, levelIndex = i % 5, freqKhz = 384_000L + i * 200_000L, coeff = 100L, voltageMv = 600 + i * 20)
+        }
+        fun makeSet(id: Int, cx: Int, mx: Int = 0): VoltageSetProfile {
+            val c0 = ClusterSetSummary(0, cx, mx, emptyList(), cx, cx, mx, mx)
+            val c1 = ClusterSetSummary(1, cx, mx, emptyList(), cx, cx, mx, mx)
+            return VoltageSetProfile(id, c0, c1)
+        }
+        val sets = listOf(
+            makeSet(1, 0, 0),
+            makeSet(2, -12, -6),
+            makeSet(4, -12, -8),
+            makeSet(6, -20, -10),
+        )
+        // Live shifted by -20 mV with one ±4 mV cold-boot drift bin -> uniquely Set 6.
+        val liveSet6 = base.mapIndexed { i, p -> p.copy(voltageMv = p.voltageMv - 20 + if (i == 3) 4 else 0) }
+        assertEquals(6, VoltageSetEstimator.inferRunningSetFromScmi(sets, liveSet6, base, emptyMap(), stockCdt))
+        assertNull(VoltageSetEstimator.inferRunningSetFromScmi(sets, liveSet6, base, emptyMap(), sltCdt))
+
+        // Live shifted by -12 mV ties Set 2 & Set 4 -> broken by hint, else null.
+        val liveSet24 = base.map { it.copy(voltageMv = it.voltageMv - 12) }
+        assertNull(VoltageSetEstimator.inferRunningSetFromScmi(sets, liveSet24, base, emptyMap(), stockCdt))
+        assertEquals(2, VoltageSetEstimator.inferRunningSetFromScmi(sets, liveSet24, base, emptyMap(), stockCdt, listOf(2)))
+        assertEquals(4, VoltageSetEstimator.inferRunningSetFromScmi(sets, liveSet24, base, emptyMap(), stockCdt, listOf(4)))
+
+        // Live matches baseline -> Set 1.
+        assertEquals(1, VoltageSetEstimator.inferRunningSetFromScmi(sets, base, base, emptyMap(), stockCdt))
     }
 
     private fun scmiPoint(domain: Int, levelIndex: Int, freqKhz: Long, coeff: Long, voltageMv: Int): ScmiPoint {

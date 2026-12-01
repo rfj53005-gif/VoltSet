@@ -18,6 +18,7 @@ jobs:
         run: |
           sh -n app/src/main/assets/backend/voltset.sh
           sh -n ksu-module/boot-completed.sh
+          sh -n ksu-module/service.sh
           sh -n ksu-module/action.sh
           sh -n ksu-module/customize.sh
           sh -n ksu-module/uninstall.sh

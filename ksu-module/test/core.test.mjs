@@ -88,6 +88,125 @@ test('SCMI quality solver and BootSetStatus match Kotlin semantics', () => {
   assert.equal(boot.runningIndex, 6);
   assert.equal(boot.pendingIndex(6), null);
   assert.equal(boot.pendingIndex(7), 7);
+
+  // SDAM2 reset to Set 1 (or 0) after boot while SCMI confirms Set 6 is active.
+  const reset = C.computeBootSetStatus({
+    firstSdamIndex: 1,
+    previousTargetIndex: 6,
+    stagedThisBootIndex: null,
+    firmwareIndex: null,
+    scmiInferredIndex: 6,
+  });
+  assert.equal(reset.rebootReadbackMismatch, true);
+  assert.equal(reset.inferredFromScmi, true);
+  assert.equal(reset.sdamUnappliedByFirmware, false);
+  assert.equal(reset.runningIndex, 6);
+  assert.equal(reset.isSdamResetAfterBoot(1), true);
+  assert.equal(reset.isSdamResetAfterBoot(0), true);
+  assert.equal(reset.pendingIndex(1), null);
+
+  // After re-arming SDAM2 to Set 6, reset warning clears and no reboot is needed.
+  const rearmed = C.computeBootSetStatus({
+    firstSdamIndex: 1,
+    previousTargetIndex: 6,
+    stagedThisBootIndex: 6,
+    firmwareIndex: null,
+    scmiInferredIndex: 6,
+  });
+  assert.equal(rearmed.runningIndex, 6);
+  assert.equal(rearmed.isSdamResetAfterBoot(6), false);
+  assert.equal(rearmed.pendingIndex(6), null);
+
+  // Explicit user stage back to Set 1 shows pending Set 1.
+  const explicitStock = C.computeBootSetStatus({
+    firstSdamIndex: 1,
+    previousTargetIndex: 6,
+    stagedThisBootIndex: 1,
+    firmwareIndex: null,
+    scmiInferredIndex: 6,
+  });
+  assert.equal(explicitStock.isSdamResetAfterBoot(1), false);
+  assert.equal(explicitStock.pendingIndex(1), 1);
+
+  // SDAM preserved Set 6 across reboot, yet live SCMI still matches Set 1.
+  const unapplied = C.computeBootSetStatus({
+    firstSdamIndex: 6,
+    previousTargetIndex: 6,
+    stagedThisBootIndex: null,
+    firmwareIndex: null,
+    scmiInferredIndex: 1,
+  });
+  assert.equal(unapplied.inferredFromScmi, false);
+  assert.equal(unapplied.sdamUnappliedByFirmware, true);
+  assert.equal(unapplied.runningIndex, 6);
+});
+
+test('inferRunningSetFromScmi matches golden & fallback profiles, breaks ties by hint, and blocks on CDT Key 7', async () => {
+  const fixturesDir = new URL('../../shared-fixtures/', import.meta.url);
+  const rawStatus = fs.readFileSync(new URL('status-golden.txt', fixturesDir), 'utf8');
+  const snap = await C.buildDeviceSnapshot(rawStatus);
+  const stockCdt = { state: 'STOCK', key7Enabled: false };
+  const sltCdt = { state: 'SLT_ENABLED', key7Enabled: true };
+  const corruptCdt = { state: 'CORRUPT', key7Enabled: false };
+
+  const makeLiveFromSet = (setId, driftEvery = 0) => {
+    const est = snap.setEstimates[setId];
+    const map = new Map();
+    for (const b of est.clus0.bins) map.set(`0:${b.freqKhz}`, b.estimatedMv);
+    for (const b of est.clus1.bins) map.set(`1:${b.freqKhz}`, b.estimatedMv);
+    return snap.baselinePoints.map((p, i) => ({
+      ...p,
+      voltageMv: map.get(`${p.domain}:${p.freqKhz}`) + (driftEvery && i % driftEvery === 0 ? (i % 2 === 0 ? 4 : -4) : 0),
+    }));
+  };
+
+  // Golden live snapshot itself runs Set 3.
+  assert.equal(
+    C.inferRunningSetFromScmi(snap.pdpCdb.sets, snap.scmiPoints, snap.baselinePoints, snap.setEstimates, stockCdt, [3]),
+    3
+  );
+  // Set 6 with ±4 mV cold-boot drift matches both with limits and with pdp_cdb-only fallback.
+  const liveSet6 = makeLiveFromSet(6, 7);
+  assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, snap.setEstimates, stockCdt), 6);
+  assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, {}, stockCdt), 6);
+
+  // Identical CX profiles (differing only in MX) require a hint to disambiguate.
+  const set2Profile = snap.pdpCdb.sets.find((s) => s.setId === 2);
+  const tiedSets = [
+    ...snap.pdpCdb.sets.filter((s) => s.setId !== 4),
+    { ...set2Profile, setId: 4 },
+  ];
+  const tiedEstimates = { ...snap.setEstimates, 4: { ...snap.setEstimates[2], setId: 4 } };
+  const liveSet2 = makeLiveFromSet(2, 9);
+  assert.equal(C.inferRunningSetFromScmi(tiedSets, liveSet2, snap.baselinePoints, tiedEstimates, stockCdt), null);
+  assert.equal(C.inferRunningSetFromScmi(tiedSets, liveSet2, snap.baselinePoints, tiedEstimates, stockCdt, [2]), 2);
+  assert.equal(C.inferRunningSetFromScmi(tiedSets, liveSet2, snap.baselinePoints, tiedEstimates, stockCdt, [4]), 4);
+
+  // CDT Key 7 active or corrupt CDT must refuse inference.
+  assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, snap.setEstimates, sltCdt), null);
+  assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, snap.setEstimates, corruptCdt), null);
+
+  // reg7151 check accepts cleared bytes 0x00 (0/0) and 0x09 (0/1), and report notes SCMI verification.
+  for (const [hex, cpu, glob] of [['00', 0, 0], ['09', 0, 1], ['88', 0, 0], ['89', 0, 1]]) {
+    const compat = C.evaluateCompatibility({
+      ...snap,
+      sdamCpussIndex: cpu,
+      sdamGlobalIndex: glob,
+      reg7151Hex: hex,
+    });
+    assert.equal(compat.items.find((x) => x.id === 'reg7151').status, 'PASS', `0x${hex}`);
+  }
+  const badCompat = C.evaluateCompatibility({ ...snap, sdamCpussIndex: 6, sdamGlobalIndex: 1, reg7151Hex: '09' });
+  assert.equal(badCompat.items.find((x) => x.id === 'reg7151').status, 'WARN');
+
+  const scmiSnap = C.enrichSnapshotHelpers({
+    ...snap,
+    sdamCpussIndex: 1,
+    bootSet: C.computeBootSetStatus({ firstSdamIndex: 1, previousTargetIndex: 6, stagedThisBootIndex: null, firmwareIndex: null, scmiInferredIndex: 6 }),
+  });
+  const report = C.formatTextReport(scmiSnap, 'v0.6.2');
+  assert.match(report, /开机档推定=6\(SCMI实测\)/);
+  assert.match(report, /SCMI核对=6/);
 });
 
 test('SCMI comparison uses the level index as well as the frequency', () => {
@@ -173,6 +292,103 @@ test('JS core matches shared golden status-golden.txt / expected-contract.json',
   assert.match(report, /\[pdp 硬件限位与本机预计范围\]/);
   assert.match(report, /启动原因 \(boot_reason\): reboot,userrequested/);
   assert.match(report, /内核崩溃记录 \(pstore\): none/);
+});
+
+test('Set switch compares estimated CX on shared frequencies and stock baselines within one cluster', () => {
+  const a = { freqKhz: 384000, baselineMv: 488, estimatedMv: 484 };
+  const b = { freqKhz: 537600, baselineMv: 500, estimatedMv: 492 };
+  const c = { freqKhz: 691200, baselineMv: 528, estimatedMv: 512 };
+  const d = { freqKhz: 787200, baselineMv: 540, estimatedMv: 520 };
+  const running = { domain: 0, bins: [a, b, c, d] };
+  const target = { domain: 0, bins: [
+    { ...d, baselineMv: 544 }, { ...c, estimatedMv: 520 }, b, { ...a, estimatedMv: 480 }, { ...a, freqKhz: 998400 },
+  ] };
+  assert.deepEqual(C.compareClusterEstimates(target, running), {
+    domain: 0, totalBins: 3, loweredBins: 1, unchangedBins: 1, raisedBins: 1, minDeltaMv: -4, maxDeltaMv: 8,
+  });
+  assert.equal(C.compareClusterEstimates(target, { ...running, domain: 1 }), null);
+  assert.equal(C.compareClusterEstimates(target, null), null);
+  assert.equal(C.compareClusterEstimates(target, { ...running, bins: [] }), null);
+});
+
+test('inspectCdt validates offset/version bounds and preserves nonzero Key 7 across duplicates', () => {
+  const makeCdt = (off0, size0, version, pairs) => {
+    const buf = new Uint8Array(64);
+    buf[0] = 0x43; buf[1] = 0x44; buf[2] = 0x54; buf[3] = 0x00;
+    buf[14] = off0 & 0xff; buf[15] = (off0 >>> 8) & 0xff;
+    buf[16] = size0 & 0xff; buf[17] = (size0 >>> 8) & 0xff;
+    buf[off0] = version;
+    const hdrLen = version === 3 ? 6 : version === 6 ? 10 : 7;
+    if (size0 >= hdrLen) {
+      buf[off0 + hdrLen - 1] = pairs.length;
+      pairs.forEach(([k, v], i) => {
+        buf[off0 + hdrLen + i * 2] = k;
+        buf[off0 + hdrLen + i * 2 + 1] = v;
+      });
+    }
+    return buf;
+  };
+  assert.equal(C.inspectCdt(makeCdt(14, 10, 6, [])).state, 'CORRUPT');
+  assert.equal(C.inspectCdt(makeCdt(18, 12, 2, [])).state, 'CORRUPT');
+  assert.equal(C.inspectCdt(makeCdt(18, 12, 7, [])).state, 'CORRUPT');
+  const dup = C.inspectCdt(makeCdt(18, 14, 6, [[7, 1], [7, 0]]));
+  assert.equal(dup.state, 'SLT_ENABLED');
+  assert.equal(dup.key7Enabled, true);
+  assert.equal(dup.key7Value, 1);
+  assert.equal(C.inspectCdt(makeCdt(18, 9, 6, [])).state, 'STOCK');
+});
+
+test('formatRange includes + sign on positive lower bounds', () => {
+  assert.equal(C.formatRange(4, 20), '+4 ~ +20 mV');
+  assert.equal(C.formatRange(-20, -4), '-20 ~ -4 mV');
+  assert.equal(C.formatRange(-4, 8), '-4 ~ +8 mV');
+  assert.equal(C.formatRange(0, 20), '0 ~ +20 mV');
+  assert.equal(C.formatRange(4, 4), '+4 mV');
+  assert.equal(C.formatRange(0, 0), '0 mV');
+});
+
+test('createQptSessionTracker matches summarizeQptSession across eviction, nulls, resync, and clear', () => {
+  const tracker = C.createQptSessionTracker(4);
+  assert.equal(tracker.snapshot(), null);
+  assert.equal(tracker.isFrozen(), false);
+  const stream = [
+    { cpuMidMw: 100, cpuLargeMw: 200, cpuTotalMw: 300, gpuMw: 50, nspMw: 0, socTotalMw: 350, dtMs: 1000, cpu0FreqKhz: 1200000, cpu1FreqKhz: 2000000, cpuTempC: 40 },
+    { cpuMidMw: null, cpuLargeMw: 300, cpuTotalMw: 300, gpuMw: null, nspMw: 10, socTotalMw: 310, dtMs: 2000, cpu0FreqKhz: 0, cpu1FreqKhz: 2400000, cpuTempC: null },
+    { cpuMidMw: 250, cpuLargeMw: null, cpuTotalMw: 250, gpuMw: 80, nspMw: null, socTotalMw: 330, dtMs: 500, cpu0FreqKhz: 1800000, cpu1FreqKhz: 0, cpuTempC: 44.5 },
+    { cpuMidMw: 0, cpuLargeMw: 0, cpuTotalMw: 0, gpuMw: 0, nspMw: 0, socTotalMw: 0, dtMs: 1000, cpu0FreqKhz: 800000, cpu1FreqKhz: 1000000, cpuTempC: 41 },
+    { cpuMidMw: 0, cpuLargeMw: 0, cpuTotalMw: 0, gpuMw: 0, nspMw: 0, socTotalMw: 0, dtMs: 1000, cpu0FreqKhz: 800000, cpu1FreqKhz: 1000000, cpuTempC: 41 },
+    { cpuMidMw: 0, cpuLargeMw: 0, cpuTotalMw: 0, gpuMw: 0, nspMw: 0, socTotalMw: 0, dtMs: 1000, cpu0FreqKhz: 800000, cpu1FreqKhz: 1000000, cpuTempC: 41 },
+    { cpuMidMw: 400, cpuLargeMw: 600, cpuTotalMw: 1000, gpuMw: 120, nspMw: 20, socTotalMw: 1140, dtMs: 1500, cpu0FreqKhz: 2200000, cpu1FreqKhz: 3200000, cpuTempC: 46 },
+    { cpuMidMw: 500, cpuLargeMw: 700, cpuTotalMw: 1200, gpuMw: 140, nspMw: 30, socTotalMw: 1370, dtMs: 500, cpu0FreqKhz: 2400000, cpu1FreqKhz: 3400000, cpuTempC: 48 },
+    { cpuMidMw: null, cpuLargeMw: null, cpuTotalMw: null, gpuMw: 90, nspMw: null, socTotalMw: 90, dtMs: 1000, cpu0FreqKhz: 0, cpu1FreqKhz: 0, cpuTempC: null },
+  ];
+  const window = [];
+  const approx = (a, b) => {
+    if (b === null) assert.equal(a, null);
+    else assert.ok(Math.abs(a - b) < 1e-6, `${a} vs ${b}`);
+  };
+  stream.forEach((sample, idx) => {
+    const inc = tracker.add(sample);
+    if (window.length >= 4) window.shift();
+    window.push(sample);
+    const ref = C.summarizeQptSession(window);
+    assert.equal(inc.sampleCount, ref.sampleCount);
+    assert.ok(Math.abs(inc.elapsedSec - ref.elapsedSec) < 1e-6);
+    approx(inc.avgCpuMidMw, ref.avgCpuMidMw);
+    approx(inc.avgCpuLargeMw, ref.avgCpuLargeMw);
+    approx(inc.avgCpuTotalMw, ref.avgCpuTotalMw);
+    approx(inc.avgGpuMw, ref.avgGpuMw);
+    approx(inc.avgNspMw, ref.avgNspMw);
+    assert.equal(inc.avgCpu0Mhz, ref.avgCpu0Mhz);
+    assert.equal(inc.avgCpu1Mhz, ref.avgCpu1Mhz);
+    approx(inc.avgCpuTempC, ref.avgCpuTempC);
+    assert.deepEqual(tracker.recentHistory(2), window.slice(-2));
+    assert.equal(tracker.isFrozen(), idx === 5);
+  });
+  tracker.clear();
+  assert.equal(tracker.snapshot(), null);
+  assert.deepEqual(tracker.recentHistory(10), []);
+  assert.equal(tracker.isFrozen(), false);
 });
 
 test('QPT parses TEMP_CPU_MC, serializes 12-col CSV, and stays compatible with 9-col CSV', () => {

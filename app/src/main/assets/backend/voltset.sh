@@ -305,7 +305,7 @@ find_energy_model_dir() {
 
 read_energy_model_snapshot() {
     local em_dir=$1 out_file=$2
-    local dom=0 cpu cdir flags count max_pwr d
+    local dom=0 cpu cdir flags flags_dec count max_pwr d
 
     : > "$out_file"
     {
@@ -321,8 +321,17 @@ read_energy_model_snapshot() {
         fi
         if [ -n "$flags" ]; then
             case "$flags" in
-                0[xX][0-9a-fA-F]*|[0-9]*)
+                0[xX]) ;;
+                0[xX]*[!0-9a-fA-F]*) ;;
+                0[xX][0-9a-fA-F]*)
                     if [ $(( flags & 1 )) -eq 0 ] || [ $(( flags & 4 )) -ne 0 ]; then
+                        continue
+                    fi
+                    ;;
+                *[!0-9]*) ;;
+                [0-9]*)
+                    flags_dec=$(awk -v f="$flags" 'BEGIN { printf "%d", f + 0 }')
+                    if [ $(( flags_dec & 1 )) -eq 0 ] || [ $(( flags_dec & 4 )) -ne 0 ]; then
                         continue
                     fi
                     ;;
@@ -343,7 +352,7 @@ read_energy_model_snapshot() {
             END {
                 for (d in freq) {
                     if (freq[d] + 0 > 0 && pwr[d] + 0 > 0) {
-                        printf "%d %d\n", freq[d], pwr[d]
+                        printf "%.0f %.0f\n", freq[d] + 0, pwr[d] + 0
                     }
                 }
             }
@@ -542,14 +551,24 @@ read_sdam2_nvmem_byte() {
 }
 
 read_sdam2_nvmem_overrides() {
+    local hi lo
     read_sdam2_nvmem_byte "$1" || return 1
-    [ $(( sdam_byte & 136 )) -eq 136 ] || return 2
-    cpuss_idx=$(( (sdam_byte >> 4) & 7 ))
-    global_idx=$(( sdam_byte & 7 ))
-    case "$cpuss_idx:$global_idx" in
-        [1-7]:[0-7]) return 0 ;;
-        *) return 2 ;;
-    esac
+    hi=$(( (sdam_byte >> 4) & 15 ))
+    lo=$(( sdam_byte & 15 ))
+    if [ "$hi" -ne 0 ] && [ $(( hi & 8 )) -eq 0 ]; then
+        return 2
+    fi
+    if [ "$lo" -ne 0 ] && [ $(( lo & 8 )) -eq 0 ]; then
+        return 2
+    fi
+    if [ "$sdam_byte" -eq 0 ]; then
+        if ! is_sm8850 || { [ -z "$vadj_platform_dev" ] && ! find_pdp_cdb >/dev/null 2>&1; }; then
+            return 2
+        fi
+    fi
+    cpuss_idx=$(( hi & 7 ))
+    global_idx=$(( lo & 7 ))
+    return 0
 }
 
 write_sdam2_nvmem_overrides() {
@@ -561,6 +580,26 @@ write_sdam2_nvmem_overrides() {
 
 reg_7151=unavailable
 regmap_node=none
+
+read_reg_7151_file() {
+    [ -r "$1" ] || return 1
+    awk -F: '
+        {
+            addr = tolower($1)
+            gsub(/^[ \t]+|[ \t]+$/, "", addr)
+            if (addr ~ /^0*7151$/) {
+                val = $2
+                gsub(/^[ \t]+|[ \t]+$/, "", val)
+                if (val ~ /^[0-9a-fA-F]{2}$/) {
+                    print tolower(val)
+                    found = 1
+                }
+                exit
+            }
+        }
+        END { if (!found) exit 1 }
+    ' "$1" 2>/dev/null
+}
 
 read_reg_7151() {
     local hint_dbg=${1:-} spmi_hint=${2:-}
@@ -576,34 +615,25 @@ read_reg_7151() {
     for rn in $candidates; do
         if [ -n "$hint_dbg" ]; then
             candidate="$hint_dbg/regmap/$rn/registers"
-            if [ -r "$candidate" ]; then
-                val=$(awk -F: '$1 == "7151" { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' "$candidate" 2>/dev/null || true)
-                if [ -n "$val" ]; then
-                    reg_7151=$val
-                    regmap_node=$rn
-                    return 0
-                fi
-            fi
-        fi
-        candidate="/sys/kernel/debug/regmap/$rn/registers"
-        if [ -r "$candidate" ]; then
-            val=$(awk -F: '$1 == "7151" { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' "$candidate" 2>/dev/null || true)
-            if [ -n "$val" ]; then
+            if val=$(read_reg_7151_file "$candidate"); then
                 reg_7151=$val
                 regmap_node=$rn
                 return 0
             fi
         fi
+        candidate="/sys/kernel/debug/regmap/$rn/registers"
+        if val=$(read_reg_7151_file "$candidate"); then
+            reg_7151=$val
+            regmap_node=$rn
+            return 0
+        fi
         while read -r mp; do
             [ -n "$mp" ] || continue
             candidate="$mp/regmap/$rn/registers"
-            if [ -r "$candidate" ]; then
-                val=$(awk -F: '$1 == "7151" { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' "$candidate" 2>/dev/null || true)
-                if [ -n "$val" ]; then
-                    reg_7151=$val
-                    regmap_node=$rn
-                    return 0
-                fi
+            if val=$(read_reg_7151_file "$candidate"); then
+                reg_7151=$val
+                regmap_node=$rn
+                return 0
             fi
         done < "$work/debugfs_mounts"
     done
@@ -616,14 +646,18 @@ read_reg_7151() {
 }
 
 read_overrides_indices() {
-    local node=$1 raw
-    raw=$(cat "$node") || return 1
-    cpuss_idx=$(printf '%s\n' "$raw" | awk -F: '/CPUSS rails index/ { gsub(/[^0-9]/, "", $2); print $2; exit }')
-    global_idx=$(printf '%s\n' "$raw" | awk -F: '/Global rails index/ { gsub(/[^0-9]/, "", $2); print $2; exit }')
-    case "$cpuss_idx:$global_idx" in
-        [0-7]:[0-7]) return 0 ;;
-        *) return 1 ;;
-    esac
+    local indices
+    indices=$(awk -F: '
+        $1 ~ /^[[:space:]]*CPUSS rails index[[:space:]]*$/ { cpu = $2; cpus++; if (NF != 2) bad = 1 }
+        $1 ~ /^[[:space:]]*Global rails index[[:space:]]*$/ { global = $2; globals++; if (NF != 2) bad = 1 }
+        END {
+            valid = "^[[:space:]]*[0-7][[:space:]]*$"
+            if (bad || cpus != 1 || globals != 1 || cpu !~ valid || global !~ valid) exit 1
+            printf "%d:%d", cpu, global
+        }
+    ' "$1") || return 1
+    cpuss_idx=${indices%:*}
+    global_idx=${indices#*:}
 }
 
 verify_overrides() {
@@ -1072,6 +1106,9 @@ write_override() {
             die "写入校验失败：读回为 CPUSS=$cpuss_idx Global=$global_idx（期望 $target_cpuss/$target_global）"
         mv "$work/last-set" "$last_set" || die "SDAM 已写入，但无法保存重启核对记录"
 
+        if [ "$action" = auto_restore ]; then
+            return 0
+        fi
         printf 'SDAM_CPUSS_IDX=%s\n' "$cpuss_idx"
         printf 'SDAM_GLOBAL_IDX=%s\n' "$global_idx"
         printf 'REG_7151=%s\n' "$sdam_hex"
@@ -1120,8 +1157,11 @@ write_auto_restore_status() {
 }
 
 restore_on_boot() {
-    local dry_run=0 enabled=0 target_set= saved_hash= k v reason key7 current err
-    [ "${1:-}" != "--dry-run" ] || dry_run=1
+    local dry_run=0 recheck=0 already_ran=0 prev_action= enabled=0 target_set= saved_hash= k v reason key7 current err obs_label
+    case "${1:-}" in
+        --dry-run) dry_run=1 ;;
+        --recheck) recheck=1 ;;
+    esac
     [ -r "$auto_conf" ] || return 0
     while IFS='=' read -r k v || [ -n "$k$v" ]; do
         case "$k" in
@@ -1133,25 +1173,33 @@ restore_on_boot() {
     [ "$enabled" = 1 ] || return 0
     case "$target_set" in [2-7]) ;; *) return 0 ;; esac
     if [ "$dry_run" = 0 ] && [ -r "$auto_status" ] && grep -qx "boot_id=$boot" "$auto_status"; then
-        return 0
+        already_ran=1
+        if [ "$recheck" = 0 ]; then
+            return 0
+        fi
+        prev_action=$(awk -F= '$1 == "action" { print $2; exit }' "$auto_status" 2>/dev/null || true)
+        case "$prev_action" in
+            skipped_already_target|written|rechecked_written|skipped_unavailable|error) ;;
+            *) return 0 ;;
+        esac
     fi
 
     reason=$(
         { getprop ro.boot.bootreason; getprop sys.boot.reason; } 2>/dev/null |
-            tr '\n[:upper:]' ' [:lower:]'
+            awk 'NF && !seen[tolower($0)]++ { printf "%s%s", (c++ ? " " : ""), tolower($0) }'
     )
     case "$reason" in
         *watchdog*|*wdog*|*wdt*|*panic*|*crash*|*lockup*|*fatal*)
             if [ "$dry_run" = 0 ] && ! write_auto_restore_config 0 "$target_set" ""; then
                 write_auto_restore_status skipped_bootreason "" "检测到异常重启（$reason），本次已跳过，关闭自动写入配置失败"
             else
-                write_auto_restore_status skipped_bootreason "" "检测到异常重启（$reason），自动写入暂停，需在 WebUI 重新开启"
+                write_auto_restore_status skipped_bootreason "" "检测到异常重启（$reason），自动写入暂停，需在 WebUI/应用重新开启"
             fi
             return
             ;;
     esac
     if ! valid_fingerprint "$saved_hash"; then
-        write_auto_restore_status skipped_firmware "" "缺少 pdp_cdb 指纹，请在 WebUI 关闭后重新开启自动写入"
+        write_auto_restore_status skipped_firmware "" "缺少 pdp_cdb 指纹，请在 WebUI/应用关闭后重新开启自动写入"
         return
     fi
     key7=$(cdt_key7)
@@ -1176,12 +1224,23 @@ restore_on_boot() {
         write_auto_restore_status skipped_unavailable "" "调压写入接口不可用，已跳过自动写入"
         return
     fi
+    if [ "$cpuss_idx" = 0 ]; then
+        obs_label="索引 0"
+    else
+        obs_label="Set $cpuss_idx"
+    fi
     if [ "$cpuss_idx" = "$target_set" ]; then
-        write_auto_restore_status skipped_already_target "$cpuss_idx" "SDAM 已是 Set $target_set，无需重复写入"
+        if [ "$already_ran" = 0 ] || [ "$dry_run" = 1 ]; then
+            write_auto_restore_status skipped_already_target "$cpuss_idx" "SDAM 已是 Set $target_set，无需重复写入"
+        fi
     elif [ "$dry_run" = 1 ]; then
-        write_auto_restore_status dry_run_would_write "$cpuss_idx" "当前为 Set $cpuss_idx，正常开机会写入 Set $target_set"
+        write_auto_restore_status dry_run_would_write "$cpuss_idx" "当前为 $obs_label，正常开机会写入 Set $target_set"
     elif err=$(write_override "$target_set" "$cpuss_idx" "$global_idx" 2>&1); then
-        write_auto_restore_status written "$cpuss_idx" "开机检测原值为 Set $cpuss_idx，已写入并回读确认 Set $target_set（下次重启生效）"
+        if [ "$recheck" = 1 ] && [ "$already_ran" = 1 ]; then
+            write_auto_restore_status rechecked_written "$cpuss_idx" "延迟复检发现 SDAM 被重置为 $obs_label，已自动补写并回读确认 Set $target_set（防下次重启掉档）"
+        else
+            write_auto_restore_status written "$cpuss_idx" "开机检测原值为 $obs_label，已写入并回读确认 Set $target_set（防下次重启掉档）"
+        fi
     else
         err=$(printf '%s' "$err" | tr '\n' ' ')
         write_auto_restore_status error "$cpuss_idx" "开机自动写入 Set $target_set 失败：$err"
@@ -1214,7 +1273,7 @@ case "$action" in
         [ "$#" = 1 ] || die "write_power_records 参数无效"
         ;;
     auto_restore)
-        case "$#:${1:-}" in 0:|1:--dry-run) ;; *) die "auto_restore 参数无效" ;; esac
+        case "$#:${1:-}" in 0:|1:--dry-run|1:--recheck) ;; *) die "auto_restore 参数无效" ;; esac
         [ -r "$auto_conf" ] && grep -qx 'enabled=1' "$auto_conf" || exit 0
         needs_debugfs=1
         ;;
@@ -1439,7 +1498,9 @@ case "$action" in
 
     read_auto_restore)
         if [ -r /data/adb/modules/voltset/boot-completed.sh ] ||
-            [ -r /data/adb/modules_update/voltset/boot-completed.sh ]; then
+            [ -r /data/adb/modules/voltset/service.sh ] ||
+            [ -r /data/adb/modules_update/voltset/boot-completed.sh ] ||
+            [ -r /data/adb/modules_update/voltset/service.sh ]; then
             printf 'KSU_MODULE_INSTALLED=1\n'
         else
             printf 'KSU_MODULE_INSTALLED=0\n'
@@ -1461,13 +1522,19 @@ case "$action" in
         ;;
 
     set_override)
-        [ "$#" = 4 ] || die "set_override 参数数量无效"
+        [ "$#" = 4 ] || [ "$#" = 5 ] || die "set_override 参数数量无效"
         [ "$1" = "$boot" ] || die "启动 ID 已改变，请刷新状态后重试"
         target_cpuss=$2
         expected_cpuss=$3
         target_global=$4
         case "$target_cpuss" in [1-7]) ;; *) die "CPUSS 档位必须为 1..7" ;; esac
+        case "$expected_cpuss" in [0-7]) ;; *) die "当前 CPUSS 档位必须为 0..7" ;; esac
         case "$target_global" in [0-7]) ;; *) die "Global 档位必须为 0..7" ;; esac
+        if [ "$#" = 5 ]; then
+            valid_fingerprint "$5" || die "pdp_cdb 指纹无效，请刷新后重试"
+            current=$(read_pdp_cdb_fingerprint) || die "无法核对 pdp_cdb 指纹，请刷新后重试"
+            [ "$current" = "$5" ] || die "pdp_cdb 已变化，请刷新并重新确认档位"
+        fi
 
         discover_vadj_platform
         discover_sdam2_nvmem
@@ -1483,6 +1550,7 @@ case "$action" in
         prev_idx=$(cat "$session/previous-target-idx" 2>/dev/null || true)
         [ "$boot_idx" = 1 ] && { [ -z "$prev_idx" ] || [ "$prev_idx" = 1 ]; } ||
             die "无法确认本次开机为 Set 1，不能保存为原厂基线"
+        [ "$(cdt_key7)" = off ] || die "无法确认 CDT Key 7 已关闭，不能保存为原厂基线"
 
         em_dbg=$(first_debugfs_mount 2>/dev/null || true)
         read_scmi_to_file "$work/scmi.csv" "" "$em_dbg" 2> "$work/scmi.err" || die "$(cat "$work/scmi.err")"

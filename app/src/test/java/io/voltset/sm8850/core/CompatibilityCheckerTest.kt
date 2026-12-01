@@ -235,6 +235,30 @@ class CompatibilityCheckerTest {
         assertTrue(text.contains("内核崩溃记录 (pstore): console-ramoops-0"))
     }
 
+    @Test
+    fun reg7151CheckAcceptsClearedValidBytesAndRejectsCorruptValues() {
+        // 0x00 -> 0/0 (both valid bits cleared) and 0x09 -> 0/1 (CPUSS valid bit cleared) are valid per qcom_voltage_adj.ko.
+        for (pair in listOf(Triple("00", 0, 0), Triple("09", 0, 1), Triple("88", 0, 0), Triple("89", 0, 1))) {
+            val (hex, cpu, glob) = pair
+            val input = sampleInput().copy(sdamCpussIndex = cpu, sdamGlobalIndex = glob, reg7151Hex = hex)
+            val regItem = CompatibilityChecker.evaluate(input).items.first { it.id == "reg7151" }
+            assertEquals("0x$hex should pass", CheckStatus.PASS, regItem.status)
+        }
+        // Mismatched nibble without valid-bit justification must still WARN.
+        val badInput = sampleInput().copy(sdamCpussIndex = 6, sdamGlobalIndex = 1, reg7151Hex = "09")
+        val badItem = CompatibilityChecker.evaluate(badInput).items.first { it.id == "reg7151" }
+        assertEquals(CheckStatus.WARN, badItem.status)
+
+        // Text report marks SCMI-verified boot Set and includes SCMI核对.
+        val scmiInput = sampleInput().copy(sdamCpussIndex = 1, sdamGlobalIndex = 1, reg7151Hex = "99")
+        val snap = sampleSnapshot(scmiInput, CompatibilityChecker.evaluate(scmiInput)).copy(
+            bootSet = BootSetStatus(firstSdamIndex = 1, previousTargetIndex = 6, stagedThisBootIndex = null, firmwareIndex = null, scmiInferredIndex = 6),
+        )
+        val reportText = CompatibilityChecker.formatTextReport(snap, "0.6.2")
+        assertTrue(reportText.contains("开机档推定=6(SCMI实测)"))
+        assertTrue(reportText.contains("SCMI核对=6"))
+    }
+
     private fun sampleInput(
         pageSizeBytes: Int? = 4096,
         debugfsPath: String? = "/sys/kernel/debug",

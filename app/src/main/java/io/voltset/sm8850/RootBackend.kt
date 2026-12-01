@@ -146,6 +146,7 @@ internal class RootBackend(private val context: Context) {
         cpussIndex: Int,
         expectedCpussIndex: Int,
         globalIndex: Int,
+        pdpCdbSha256: String?,
     ): OverrideWriteResult {
         val output = execute(
             listOf(
@@ -154,14 +155,15 @@ internal class RootBackend(private val context: Context) {
                 cpussIndex.toString(),
                 expectedCpussIndex.toString(),
                 globalIndex.toString(),
-            ),
+            ) + listOfNotNull(pdpCdbSha256?.takeIf { cpussIndex != 1 }),
         )
         val kv = BackendOutput(output).values
+        check(kv["SDAM_CPUSS_IDX"] == cpussIndex.toString() && kv["SDAM_GLOBAL_IDX"] == globalIndex.toString()) {
+            "写后读数与确认的 CPU / Global 档位不符，请刷新核对"
+        }
         return OverrideWriteResult(
-            sdamCpussIndex = kv["SDAM_CPUSS_IDX"]?.toIntOrNull()
-                ?: error("未返回写后 SDAM Set 索引"),
-            sdamGlobalIndex = kv["SDAM_GLOBAL_IDX"]?.toIntOrNull()
-                ?: error("未返回写后 Global Set 索引"),
+            sdamCpussIndex = cpussIndex,
+            sdamGlobalIndex = globalIndex,
             reg7151Hex = kv["REG_7151"]?.takeIf { it != "unavailable" },
         )
     }
@@ -251,11 +253,16 @@ internal class RootBackend(private val context: Context) {
         }
     }
 
+    suspend fun runAutoRestoreRecheck(timeoutSeconds: Long = 25L) {
+        execute(listOf("auto_restore", "--recheck"), 16 * 1024, timeoutSeconds = timeoutSeconds)
+    }
+
     private suspend fun execute(
         args: List<String>,
         maxOutputBytes: Int = MAX_BACKEND_OUTPUT_BYTES,
+        timeoutSeconds: Long = 20L,
     ): String = withContext(Dispatchers.IO) {
-        runRootCommand(context.cacheDir, backendArguments(args)) { outputFile, exitCode, _ ->
+        runRootCommand(context.cacheDir, backendArguments(args), timeoutSeconds = timeoutSeconds) { outputFile, exitCode, _ ->
             check(outputFile.length() <= maxOutputBytes) { "Root 后端返回的数据超出预期" }
             val output = outputFile.readText()
             if (exitCode != 0) {
@@ -303,8 +310,8 @@ internal class RootBackend(private val context: Context) {
         val adjDirPath = kv["ADJ_DIR"]?.takeIf { it != "none" && it.isNotBlank() }
         val regmapNode = kv["REGMAP_NODE"]?.takeIf { it != "none" && it.isNotBlank() }
         val adjError = kv["ADJ_ERROR"]
-        val sdamCpussIndex = kv["SDAM_CPUSS_IDX"]?.toIntOrNull()
-        val sdamGlobalIndex = kv["SDAM_GLOBAL_IDX"]?.toIntOrNull()
+        val sdamCpussIndex = kv["SDAM_CPUSS_IDX"]?.toIntOrNull()?.takeIf { it in 0..7 }
+        val sdamGlobalIndex = kv["SDAM_GLOBAL_IDX"]?.toIntOrNull()?.takeIf { it in 0..7 }
         val reg7151Hex = kv["REG_7151"]?.takeIf { it.isNotBlank() && it != "unavailable" }
         val pdpCdbPath = kv["PDP_CDB_PATH"]?.takeIf { it != "none" }
         val pdpCdbSha256 = AutoRestoreParser.parsePdpCdbFingerprint(kv["PDP_CDB_SHA256"])
@@ -329,12 +336,10 @@ internal class RootBackend(private val context: Context) {
         }
         val cdtStatus = CdtInspector.inspect(cdtBytes)
 
-        val bootSet = BootSetStatus(
-            firstSdamIndex = kv["FIRST_SDAM_IDX"]?.toIntOrNull()?.takeIf { it in 0..7 },
-            previousTargetIndex = kv["PREVIOUS_TARGET_IDX"]?.toIntOrNull()?.takeIf { it in 1..7 },
-            stagedThisBootIndex = kv["STAGED_THIS_BOOT_IDX"]?.toIntOrNull()?.takeIf { it in 1..7 },
-            firmwareIndex = pdpCdb?.overrideSetId?.takeIf { it in 1..7 },
-        )
+        val firstSdamIdx = kv["FIRST_SDAM_IDX"]?.toIntOrNull()?.takeIf { it in 0..7 }
+        val prevTargetIdx = kv["PREVIOUS_TARGET_IDX"]?.toIntOrNull()?.takeIf { it in 1..7 }
+        val stagedThisBootIdx = kv["STAGED_THIS_BOOT_IDX"]?.toIntOrNull()?.takeIf { it in 1..7 }
+        val firmwareOverrideIdx = pdpCdb?.overrideSetId?.takeIf { it in 1..7 }
         val initialPoints = reply.blocks["SCMI"]?.let { ScmiPlanParser.parseCsv(it, isSm8850) }.orEmpty()
         val qualityReport = reply.blocks["SCMI_RECHECK"]?.let { csv ->
             ScmiQualityReport.evaluate(initialPoints, ScmiPlanParser.parseCsv(csv, isSm8850))
@@ -359,8 +364,6 @@ internal class RootBackend(private val context: Context) {
             "suntuner" -> BaselineSource.SUNTUNER
             else -> BaselineSource.NONE
         }
-        val activeSet = bootSet.runningIndex?.let { id -> pdpCdb?.sets?.firstOrNull { it.setId == id } }
-        val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)
 
         val pdpFwPath = kv["PDP_FW_PATH"]?.takeIf { it != "none" }
         var pdpFwError = kv["PDP_FW_ERROR"]
@@ -394,6 +397,23 @@ internal class RootBackend(private val context: Context) {
             baselinePoints = baselinePoints,
             limits = pdpHardwareLimits,
         )
+        val scmiInferredIdx = VoltageSetEstimator.inferRunningSetFromScmi(
+            sets = pdpCdb?.sets.orEmpty(),
+            scmiPoints = scmiPoints,
+            baselinePoints = baselinePoints,
+            setEstimates = setEstimates,
+            cdtStatus = cdtStatus,
+            preferredHintSetIds = listOfNotNull(prevTargetIdx, firstSdamIdx?.takeIf { it in 1..7 }),
+        )
+        val bootSet = BootSetStatus(
+            firstSdamIndex = firstSdamIdx,
+            previousTargetIndex = prevTargetIdx,
+            stagedThisBootIndex = stagedThisBootIdx,
+            firmwareIndex = firmwareOverrideIdx,
+            scmiInferredIndex = scmiInferredIdx,
+        )
+        val activeSet = bootSet.runningIndex?.let { id -> pdpCdb?.sets?.firstOrNull { it.setId == id } }
+        val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)
         val systemProbe = SystemProbeParser.parse(
             probeBlock = reply.blocks["PROBE"],
             adjDirPath = adjDirPath,

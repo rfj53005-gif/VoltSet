@@ -77,8 +77,7 @@ function fixture(t) {
   };
 }
 
-test('boot hook only writes to the current SDAM fixture after all checks and one read-back', (t) => {
-  const f = fixture(t);
+function mockSdam(f) {
   const nvmem = '/sys/devices/0-00/sdam@7100/sdam2/nvmem';
   const data = Buffer.alloc(128);
   data[81] = 0xa9; // CPUSS 2, Global 1, both validity bits set.
@@ -88,7 +87,46 @@ test('boot hook only writes to the current SDAM fixture after all checks and one
   fs.mkdirSync(f.at('/sys/bus/nvmem/devices'), { recursive: true });
   fs.symlinkSync(f.at(path.dirname(nvmem)), f.at('/sys/bus/nvmem/devices/sdam2'));
 
-  const readByte = () => fs.readFileSync(f.at(nvmem))[81];
+  return () => fs.readFileSync(f.at(nvmem))[81];
+}
+
+test('manual Set writes recheck firmware and current indices under lock and allow stock recovery without a table', (t) => {
+  const f = fixture(t);
+  const readByte = mockSdam(f);
+  const hash = f.fingerprint();
+  f.write(PDP_CDB, 'different table');
+  const stale = f.backend('set_override', BOOT, '6', '2', '1', hash);
+  assert.notEqual(stale.status, 0);
+  assert.match(stale.stderr, /pdp_cdb 已变化/);
+  assert.equal(readByte(), 0xa9);
+  assert.equal(fs.existsSync(f.at(DATA + '/persistent/last-set')), false);
+  const current = f.fingerprint();
+  assert.notEqual(f.backend('set_override', BOOT, '6', '2', '0', current).status, 0);
+  assert.equal(readByte(), 0xa9);
+  const applied = f.backend('set_override', BOOT, '6', '2', '1', current);
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(readByte(), 0xe9);
+  assert.match(applied.stdout, /^SDAM_GLOBAL_IDX=1$/m);
+  fs.unlinkSync(f.at(PDP_CDB));
+  const reset = f.backend('set_override', BOOT, '1', '6', '1');
+  assert.equal(reset.status, 0, reset.stderr);
+  assert.equal(readByte(), 0x99);
+});
+
+test('invalid or conflicting debugfs index text does not reach the Set write node', (t) => {
+  const f = fixture(t);
+  const node = '/sys/kernel/debug/qcom_voltage_adj';
+  f.write(node + '/set_overrides', 'untouched');
+  for (const cpu of ['-2', 'error 2', '2\nCPUSS rails index: 3']) {
+    f.write(node + '/get_overrides', 'CPUSS rails index: ' + cpu + '\nGlobal rails index: 1\n');
+    assert.notEqual(f.backend('set_override', BOOT, '6', '2', '1').status, 0);
+    assert.equal(fs.readFileSync(f.at(node + '/set_overrides'), 'utf8'), 'untouched');
+  }
+});
+
+test('boot hook only writes to the current SDAM fixture after all checks and one read-back', (t) => {
+  const f = fixture(t);
+  const readByte = mockSdam(f);
   const quick = f.backend('quick_status');
   assert.equal(quick.status, 0, quick.stderr);
   assert.match(quick.stdout, /^SDAM_CPUSS_IDX=2$/m);
@@ -266,9 +304,9 @@ test('WebUI can read the first status of a new boot and cleans up a short chunk'
   assert.deepEqual(listTransfers(), []);
 });
 
-function powerPage() {
-  const node = () => ({ textContent: '', classList: { toggle() {} } });
-  const nodes = new Map([['refreshBtn', node()], ['modalBackdrop', node()]]);
+function webUiPage(tab = 'power', snapshot = { bootCpussIndex: 6, systemProbe: { qptRails: ['cpu-m'] } }) {
+  const node = () => ({ textContent: '', classList: { toggle() {}, add() {}, remove() {} } });
+  const nodes = new Map(['refreshBtn', 'modalBackdrop', 'modalContent', 'modalCancel', 'modalConfirm'].map((id) => [id, node()]));
   let redraws = 0;
   nodes.set('mainContent', {
     set innerHTML(html) {
@@ -283,18 +321,52 @@ function powerPage() {
   };
   const window = { VoltSetCore: C, addEventListener() {} };
   vm.runInNewContext(app.replace('  refresh();\n})();', [
-    '  window.powerPage = { state, render, startQptMonitor, stopQptMonitor };',
+    '  window.testPage = { state, render, startQptMonitor, stopQptMonitor };',
     '})();',
   ].join('\n')), { document, window, setTimeout, clearTimeout, setInterval, clearInterval, performance });
-  const page = window.powerPage;
-  page.state.tab = 'power';
-  page.state.snapshot = { bootCpussIndex: 6, systemProbe: { qptRails: ['cpu-m'] } };
+  const page = window.testPage;
+  page.state.tab = tab;
+  page.state.snapshot = snapshot;
   page.render();
   return { window, page, nodes, redraws: () => redraws };
 }
 
+test('WebUI previews against the boot Set and can confirm a stock reset after losing the firmware table', async (t) => {
+  const f = fixture(t);
+  const readByte = mockSdam(f);
+  const golden = await C.buildDeviceSnapshot(fs.readFileSync(new URL('../../shared-fixtures/status-golden.txt', import.meta.url), 'utf8'));
+  const snap = C.enrichSnapshotHelpers({ ...golden, bootId: BOOT, sdamCpussIndex: 2, sdamGlobalIndex: 1 });
+  const { window, page, nodes } = webUiPage('sets', snap);
+  const calls = [];
+  window.ksu = {
+    exec(command, _options, callback) {
+      calls.push(command);
+      const result = f.run(['-c', f.translate(command)]);
+      window[callback](result.status, result.stdout, result.stderr);
+    },
+  };
+  nodes.get('resetSet1Btn').onclick();
+  assert.match(nodes.get('modalContent').innerHTML, /相对本次开机 Set 3/);
+  const oldConfirm = nodes.get('modalConfirm').onclick;
+  page.state.snapshot = C.enrichSnapshotHelpers({ ...snap, pdpCdb: null, pdpCdbSha256: null, pdpCdbError: 'unavailable', setEstimates: {} });
+  await oldConfirm();
+  assert.equal(calls.length, 0);
+  assert.equal(readByte(), 0xa9);
+  fs.unlinkSync(f.at(PDP_CDB));
+  page.render();
+  nodes.get('resetSet1Btn').onclick();
+  assert.match(nodes.get('modalContent').innerHTML, /恢复默认 CPU 档位 Set 1/);
+  assert.doesNotMatch(nodes.get('modalContent').innerHTML, /表定偏移|同频 CX 变化/);
+  await nodes.get('modalConfirm').onclick();
+  assert.equal(calls.length, 1);
+  assert.equal(page.state.error, null);
+  assert.equal(page.state.snapshot.sdamCpussIndex, 1);
+  assert.equal(page.state.snapshot.sdamGlobalIndex, 1);
+  assert.equal(readByte(), 0x99);
+});
+
 test('WebUI uses one spawn and updates QPT readings without replacing the controls', async () => {
-  const { window, page, nodes, redraws } = powerPage();
+  const { window, page, nodes, redraws } = webUiPage();
   const lease = DATA + '/qpt-web.ABC12345';
   const calls = [];
   let child;
@@ -336,7 +408,7 @@ test('WebUI uses one spawn and updates QPT readings without replacing the contro
 });
 
 test('stopping while an older WebUI host is enabling QPT restores the previous switch state', async () => {
-  const { window, page } = powerPage();
+  const { window, page } = webUiPage();
   let enableFinished;
   let disableCount = 0;
   window.ksu = {
@@ -490,4 +562,244 @@ test('WebUI renders SVG sparkline points and exposes revertBootSetBtn on pending
   page.render();
   assert.ok(nodes.get('revertBootSetBtn'));
   assert.equal(typeof nodes.get('revertBootSetBtn').onclick, 'function');
+});
+
+test('save_baseline rejects active CDT Key 7 and status survives malformed energy_model flags and parses zero-padded 0x7151', (t) => {
+  const f = fixture(t);
+  f.write(DATA + '/session/boot', BOOT + '\n');
+  f.write(DATA + '/session/boot-cpuss-idx', '1\n');
+  const em = '/sys/kernel/debug/energy_model';
+  f.write(em + '/cpu0/flags', '0x1\n');
+  f.write(em + '/cpu0/ps:0/frequency', '384000\n');
+  f.write(em + '/cpu0/ps:0/power', '9144\n');
+  f.write(em + '/cpu0/ps:1/frequency', '537600\n');
+  f.write(em + '/cpu0/ps:1/power', '12802\n');
+  f.write(em + '/cpu4/flags', '0x1z\n'); // malformed flags must not crash set -eu
+  f.write(em + '/cpu4/ps:0/frequency', '300000\n');
+  f.write(em + '/cpu4/ps:0/power', '100\n');
+  f.write(em + '/cpu6/flags', '0x00000001\n');
+  f.write(em + '/cpu6/ps:0/frequency', '768000\n');
+  f.write(em + '/cpu6/ps:0/power', '30672\n');
+  f.write(em + '/cpu6/ps:1/frequency', '883200\n');
+  f.write(em + '/cpu6/ps:1/power', '36933\n');
+  f.write('/sys/kernel/debug/regmap/0-00/registers', '07150: 00\n07151: E9\n');
+
+  const cdt = Buffer.alloc(1024);
+  cdt.write('CDT');
+  cdt.writeUInt16LE(18, 14);
+  cdt.writeUInt16LE(12, 16);
+  cdt[18] = 6; cdt[27] = 1; cdt[28] = 7; cdt[29] = 1;
+  f.write(CDT, cdt);
+  const blocked = f.backend('save_baseline', BOOT);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /CDT Key 7/);
+
+  cdt[29] = 0;
+  f.write(CDT, cdt);
+  const ok = f.backend('save_baseline', BOOT);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^BASELINE_SOURCE=voltset$/m);
+
+  const st = f.backend('status');
+  assert.equal(st.status, 0, st.stderr);
+  assert.match(st.stdout, /^REG_7151=e9$/m);
+  assert.match(st.stdout, /^SCMI_SOURCE=energy_model$/m);
+});
+
+test('WebUI Sets tab shows mismatch/lock/unavailable banners, index 0 label, and guards stale reboot confirmations', async (t) => {
+  const f = fixture(t);
+  const golden = await C.buildDeviceSnapshot(fs.readFileSync(new URL('../../shared-fixtures/status-golden.txt', import.meta.url), 'utf8'));
+  const snap = C.enrichSnapshotHelpers({
+    ...golden,
+    bootId: BOOT,
+    adjAvailable: false,
+    adjError: '无调压节点',
+    sdamCpussIndex: 0,
+    pdpCdb: { ...golden.pdpCdb, overrideSetId: 4 },
+    bootSet: C.computeBootSetStatus({ firstSdamIndex: 0, previousTargetIndex: 6, stagedThisBootIndex: null, firmwareIndex: 4 }),
+  });
+  let html = '';
+  const node = () => ({ textContent: '', classList: { toggle() {}, add() {}, remove() {} } });
+  const nodes = new Map(['refreshBtn', 'modalBackdrop', 'modalContent', 'modalCancel', 'modalConfirm'].map((id) => [id, node()]));
+  nodes.set('mainContent', {
+    set innerHTML(v) {
+      html = v;
+      for (const m of v.matchAll(/\bid="([^"]+)"/g)) nodes.set(m[1], node());
+    },
+  });
+  const document = { getElementById: (id) => nodes.get(id), querySelectorAll: () => [], addEventListener() {} };
+  const window = { VoltSetCore: C, addEventListener() {} };
+  vm.runInNewContext(app.replace('  refresh();\n})();', [
+    '  window.testPage = { state, render };',
+    '})();',
+  ].join('\n')), { document, window, setTimeout, clearTimeout, setInterval, clearInterval, performance });
+  const page = window.testPage;
+  page.state.tab = 'sets';
+  page.state.snapshot = snap;
+  page.render();
+  assert.match(html, /索引 0/);
+  assert.match(html, /重启后读回不一致/);
+  assert.match(html, /固件 pdp_cdb 已强制锁定 Set 4/);
+  assert.match(html, /未检测到 qcom_voltage_adj 内核接口/);
+
+  // Stale reboot modal confirmation must not execute backend reboot.
+  const calls = [];
+  window.ksu = { exec(cmd, _opts, cb) { calls.push(cmd); window[cb](0, '', ''); } };
+  const pendingSnap = C.enrichSnapshotHelpers({
+    ...golden,
+    bootId: BOOT,
+    sdamCpussIndex: 6,
+    sdamGlobalIndex: 1,
+    bootSet: C.computeBootSetStatus({ firstSdamIndex: 3, previousTargetIndex: 3, stagedThisBootIndex: 6, firmwareIndex: null }),
+  });
+  page.state.snapshot = pendingSnap;
+  page.render();
+  nodes.get('rebootBtn').onclick();
+  const staleConfirm = nodes.get('modalConfirm').onclick;
+  page.state.snapshot = snap;
+  await staleConfirm();
+  assert.equal(calls.length, 0);
+});
+
+test('nvmem accepts cleared 0x7151 nibbles on SM8850 and auto_restore --recheck recovers late SDAM resets safely', (t) => {
+  const f = fixture(t);
+  const nvmem = '/sys/devices/0-00/sdam@7100/sdam2/nvmem';
+  const readByte = mockSdam(f);
+  const writeByte = (val) => {
+    const buf = Buffer.alloc(128);
+    buf[81] = val;
+    f.write(nvmem, buf);
+  };
+
+  // Valid cleared/unset nibbles matching qcom_voltage_adj.ko (0x00, 0x09, 0x88, 0x89).
+  for (const [val, expCpu, expGlob] of [[0x00, 0, 0], [0x09, 0, 1], [0x88, 0, 0], [0x89, 0, 1]]) {
+    writeByte(val);
+    const q = f.backend('quick_status');
+    assert.equal(q.status, 0, q.stderr);
+    assert.match(q.stdout, /^ADJ_AVAILABLE=1$/m, `0x${val.toString(16)}`);
+    assert.match(q.stdout, new RegExp(`^SDAM_CPUSS_IDX=${expCpu}$`, 'm'));
+    assert.match(q.stdout, new RegExp(`^SDAM_GLOBAL_IDX=${expGlob}$`, 'm'));
+  }
+
+  // Invalid nibble values without valid bit must still be rejected.
+  for (const val of [0x55, 0x01, 0x61, 0x19]) {
+    writeByte(val);
+    const q = f.backend('quick_status');
+    assert.equal(q.status, 0, q.stderr);
+    assert.match(q.stdout, /^ADJ_AVAILABLE=0$/m, `0x${val.toString(16)} must be rejected`);
+  }
+
+  // 0x00 must be rejected when neither SM8850 nor pdp_cdb/vadj matches.
+  writeByte(0x00);
+  f.stub('getprop', 'case "$1" in ro.boot.slot_suffix) echo _a ;; ro.soc.model) echo SM8750 ;; esac');
+  const nonSm8850 = f.backend('quick_status');
+  assert.match(nonSm8850.stdout, /^ADJ_AVAILABLE=0$/m);
+
+  // Restore SM8850 getprop stub for auto_restore --recheck test.
+  f.stub('getprop', [
+    'case "$1" in',
+    '  ro.boot.slot_suffix) echo _a ;;',
+    '  ro.soc.model) echo SM8850 ;;',
+    '  ro.product.device|ro.product.model|ro.build.version.incremental) echo fixture ;;',
+    '  ro.boot.dtb_idx) echo 2 ;;',
+    '  ro.boot.bootreason) echo reboot,userrequested ;;',
+    '  sys.boot.reason) echo "$BOOT_REASON" ;;',
+    'esac',
+  ].join('\n'));
+
+  // Arm auto_restore for Set 6, start boot with SDAM already at Set 6 (0xe9).
+  writeByte(0xe9);
+  const arm = f.backend('set_auto_restore', '1', '6', BOOT, f.fingerprint());
+  assert.equal(arm.status, 0, arm.stderr);
+  assert.equal(f.backend('auto_restore').status, 0);
+  assert.equal(f.status().action, 'skipped_already_target');
+
+  // Recheck while SDAM is still Set 6 -> no-op, preserves previous status.
+  assert.equal(f.backend('auto_restore', '--recheck').status, 0);
+  assert.equal(f.status().action, 'skipped_already_target');
+  assert.equal(readByte(), 0xe9);
+
+  // Simulate late HyperOS service clearing SDAM2 to 0x09 (CPUSS=0, Global=1).
+  writeByte(0x09);
+  const rec = f.backend('auto_restore', '--recheck');
+  assert.equal(rec.status, 0, rec.stderr);
+  assert.equal(readByte(), 0xe9);
+  assert.equal(f.status().action, 'rechecked_written');
+
+  // Circuit-breaker status (skipped_cdt) must NEVER be bypassed by --recheck.
+  f.write(STATUS, `boot_id=${BOOT}\ntime=2026-12-01 00:00:00\naction=skipped_cdt\ntarget_set=6\nobserved_set=\ndetail=cdt\n`);
+  writeByte(0x09);
+  assert.equal(f.backend('auto_restore', '--recheck').status, 0);
+  assert.equal(readByte(), 0x09);
+  assert.equal(f.status().action, 'skipped_cdt');
+
+  // read_auto_restore recognizes Magisk/APatch service.sh even when boot-completed.sh is absent.
+  fs.unlinkSync(f.at('/data/adb/modules/voltset/boot-completed.sh'));
+  f.write('/data/adb/modules/voltset/service.sh', '#!/system/bin/sh\n');
+  const ar = f.backend('read_auto_restore');
+  assert.equal(ar.status, 0, ar.stderr);
+  assert.match(ar.stdout, /^KSU_MODULE_INSTALLED=1$/m);
+});
+
+test('WebUI shows SCMI-verified boot Set and one-tap re-arm when SDAM2 is reset after boot', async (t) => {
+  const f = fixture(t);
+  const readByte = mockSdam(f);
+  const golden = await C.buildDeviceSnapshot(fs.readFileSync(new URL('../../shared-fixtures/status-golden.txt', import.meta.url), 'utf8'));
+  const snap = C.enrichSnapshotHelpers({
+    ...golden,
+    bootId: BOOT,
+    sdamCpussIndex: 2,
+    sdamGlobalIndex: 1,
+    bootSet: C.computeBootSetStatus({
+      firstSdamIndex: 2,
+      previousTargetIndex: 6,
+      stagedThisBootIndex: null,
+      firmwareIndex: null,
+      scmiInferredIndex: 6,
+    }),
+  });
+  let html = '';
+  const node = () => ({ textContent: '', classList: { toggle() {}, add() {}, remove() {} } });
+  const nodes = new Map(['refreshBtn', 'modalBackdrop', 'modalContent', 'modalCancel', 'modalConfirm'].map((id) => [id, node()]));
+  nodes.set('mainContent', {
+    set innerHTML(v) {
+      html = v;
+      for (const m of v.matchAll(/\bid="([^"]+)"/g)) nodes.set(m[1], node());
+    },
+  });
+  const document = { getElementById: (id) => nodes.get(id), querySelectorAll: () => [], addEventListener() {} };
+  const window = { VoltSetCore: C, addEventListener() {} };
+  vm.runInNewContext(app.replace('  refresh();\n})();', [
+    '  window.testPage = { state, render };',
+    '})();',
+  ].join('\n')), { document, window, setTimeout, clearTimeout, setInterval, clearInterval, performance });
+  const page = window.testPage;
+  page.state.tab = 'sets';
+  page.state.snapshot = snap;
+  page.render();
+
+  assert.match(html, /SCMI 实测确认/);
+  assert.match(html, /Set 6 降压已生效，但 SDAM2 已被重置/);
+  assert.ok(nodes.get('rearmBootSetBtn'));
+  assert.equal(nodes.get('rebootBtn'), undefined);
+
+  // Clicking one-tap re-arm opens confirmation modal and writes Set 6 without triggering a pending reboot.
+  window.ksu = {
+    exec(command, _opts, cb) {
+      const result = f.run(['-c', f.translate(command)]);
+      window[cb](result.status, result.stdout, result.stderr);
+    },
+  };
+  // Align pdp_cdb fingerprint in fixture with golden snapshot so set_override succeeds.
+  f.write(PDP_CDB, Buffer.from(golden.pdpCdb ? 'fixture' : ''));
+  page.state.snapshot = C.enrichSnapshotHelpers({ ...snap, pdpCdbSha256: f.fingerprint() });
+  page.render();
+  nodes.get('rearmBootSetBtn').onclick();
+  await nodes.get('modalConfirm').onclick();
+  assert.equal(page.state.error, null);
+  assert.equal(readByte(), 0xe9);
+  assert.equal(page.state.snapshot.sdamCpussIndex, 6);
+  assert.equal(page.state.snapshot.sdamResetAfterBoot, false);
+  assert.equal(page.state.snapshot.pendingReboot, false);
+  assert.match(html, /SCMI 实测 Set 6 已生效 · SDAM2 已补写保持 Set 6/);
 });

@@ -20,6 +20,24 @@ import java.util.zip.GZIPInputStream
 class SharedContractParityTest {
 
     @Test
+    fun setSwitchCountsOnlyComparableFrequenciesInTheSameCluster() {
+        val snapshot = parseGoldenSnapshotPureJvm(File(resolveFixturesDir(), "status-golden.txt").readText())
+        val runningSet = snapshot.setEstimates.getValue(snapshot.bootCpussIndex!!)
+        val running = runningSet.clus0!!
+        val (a, b, c, d) = running.bins
+        val target = running.copy(bins = listOf(
+            d.copy(baselineMv = d.baselineMv + 4),
+            c.copy(estimatedMv = c.estimatedMv + 8),
+            b, a.copy(estimatedMv = a.estimatedMv - 4),
+            a.copy(freqKhz = a.freqKhz + 1),
+        ))
+        assertEquals(ClusterVoltageStats(0, 3, 1, 1, 1, -4, 8), target.compareWith(running))
+        assertNull(target.compareWith(runningSet.clus1))
+        assertNull(target.compareWith(null))
+        assertNull(target.compareWith(running.copy(bins = emptyList())))
+    }
+
+    @Test
     fun kotlinCoreMatchesSharedGoldenContract() {
         val fixturesDir = resolveFixturesDir()
         val rawStatus = File(fixturesDir, "status-golden.txt").readText()
@@ -136,12 +154,6 @@ class SharedContractParityTest {
         val prevTarget = values["PREVIOUS_TARGET_IDX"]?.toIntOrNull()?.takeIf { it in 1..7 }
         val stagedThis = values["STAGED_THIS_BOOT_IDX"]?.toIntOrNull()?.takeIf { it in 1..7 }
         val firmwareOverride = pdpCdb.overrideSetId?.takeIf { it in 1..7 }
-        val bootSet = BootSetStatus(
-            firstSdamIndex = firstSdam,
-            previousTargetIndex = prevTarget,
-            stagedThisBootIndex = stagedThis,
-            firmwareIndex = firmwareOverride,
-        )
 
         val initialScmi = ScmiPlanParser.parseCsv(blocks["SCMI"]?.joinToString("\n").orEmpty(), isSm8850)
         val recheckScmi = blocks["SCMI_RECHECK"]?.joinToString("\n")?.let { ScmiPlanParser.parseCsv(it, isSm8850) }
@@ -209,6 +221,21 @@ class SharedContractParityTest {
             ),
         )
         val setEstimates = VoltageSetEstimator.estimateAll(pdpCdb.sets, baselinePoints, limits)
+        val scmiInferredIndex = VoltageSetEstimator.inferRunningSetFromScmi(
+            sets = pdpCdb.sets,
+            scmiPoints = scmiPoints,
+            baselinePoints = baselinePoints,
+            setEstimates = setEstimates,
+            cdtStatus = cdtStatus,
+            preferredHintSetIds = listOfNotNull(prevTarget, firstSdam?.takeIf { it in 1..7 }),
+        )
+        val bootSet = BootSetStatus(
+            firstSdamIndex = firstSdam,
+            previousTargetIndex = prevTarget,
+            stagedThisBootIndex = stagedThis,
+            firmwareIndex = firmwareOverride,
+            scmiInferredIndex = scmiInferredIndex,
+        )
         val activeSet = bootSet.runningIndex?.let { id -> pdpCdb.sets.firstOrNull { it.setId == id } }
         val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)
 

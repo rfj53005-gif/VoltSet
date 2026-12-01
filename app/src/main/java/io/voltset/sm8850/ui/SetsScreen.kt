@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -132,7 +134,7 @@ internal fun SetsScreen(
         }
 
         val autoRestore = state.autoRestore
-        if (autoRestore != null && (autoRestore.moduleInstalled || autoRestore.config.enabled)) {
+        if (autoRestore != null) {
             item(key = "auto_restore") {
                 AutoRestoreCard(
                     snapshot = snapshot,
@@ -198,7 +200,7 @@ internal fun SetsScreen(
                     profile = profile,
                     bootLabel = when (profile.setId) {
                         snapshot.bootSet.firmwareIndex -> "固件锁定"
-                        snapshot.bootCpussIndex -> "开机推定"
+                        snapshot.bootCpussIndex -> if (snapshot.bootSet.inferredFromScmi) "SCMI 实测生效" else "开机推定"
                         else -> null
                     },
                     isSdamTarget = snapshot.sdamCpussIndex == profile.setId,
@@ -206,6 +208,7 @@ internal fun SetsScreen(
                     measuredPdp0 = pdp0Measured.takeIf { isRunningSet && it.minDeltaMv != null && it.maxDeltaMv != null },
                     measuredPdp1 = pdp1Measured.takeIf { isRunningSet && it.minDeltaMv != null && it.maxDeltaMv != null },
                     estimate = snapshot.setEstimates[profile.setId],
+                    runningEstimate = snapshot.setEstimates[snapshot.bootCpussIndex],
                     canApply = state.controlsEnabled && snapshot.canSelectSet(profile.setId),
                     expanded = profile.setId in state.expandedSetIds,
                     onToggleExpand = { onToggleExpanded(profile.setId) },
@@ -338,7 +341,9 @@ private fun StatusHeroCard(
                     value = bootIndex?.let { "Set $it" } ?: "待确认",
                     detail = when {
                         boot.firmwareIndex != null -> "固件锁定"
+                        boot.inferredFromScmi -> "SCMI 实测确认"
                         bootIndex != null -> "首次 SDAM 读回推定"
+                        boot.firstSdamIndex == 0 && boot.previousTargetIndex == null -> "SDAM 初始索引 0"
                         else -> "需核对开机档"
                     },
                     container = MaterialTheme.colorScheme.primaryContainer,
@@ -361,20 +366,74 @@ private fun StatusHeroCard(
 
             val previous = boot.previousTargetIndex
             val firstRead = boot.firstSdamIndex
-            if (previous != null && firstRead != null) {
-                if (boot.rebootReadbackMismatch) {
-                    val observed = if (firstRead == 0) "索引 0" else "Set $firstRead"
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = semantic.warnContainer,
-                        contentColor = semantic.onWarnContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+            if (snapshot.sdamResetAfterBoot && bootIndex != null) {
+                val liveLabel = if (liveIndex == 0) "索引 0" else "Set $liveIndex"
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = semantic.warnContainer,
+                    contentColor = semantic.onWarnContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "重启后读回不一致。上次写入 Set $previous，本次首次读回 $observed。",
-                            modifier = Modifier.padding(12.dp),
+                            text = "Set $bootIndex 降压已生效，但 SDAM2 已被重置",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "本次开机 SCMI 实测已按 Set $bootIndex 运行，但 SDAM2 当前读回为 $liveLabel；直接再次重启会掉档。建议补写并开启下方「开机自动补写」。",
                             style = MaterialTheme.typography.bodySmall,
                         )
+                        if (snapshot.activeBootSet != null) {
+                            Button(
+                                onClick = onRevertBootSet,
+                                enabled = controlsEnabled && snapshot.canSelectSet(bootIndex),
+                            ) {
+                                Text("立即补写 Set $bootIndex（防掉档）")
+                            }
+                        }
+                    }
+                }
+            } else if (boot.sdamUnappliedByFirmware) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = semantic.warnContainer,
+                    contentColor = semantic.onWarnContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "注意：SDAM 读回 Set ${boot.firstSdamIndex}，但 SCMI 实测电压与原厂 Set 1 一致，本机固件可能未应用 SDAM 档位。",
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            } else if (previous != null && firstRead != null) {
+                if (boot.rebootReadbackMismatch) {
+                    val observed = if (firstRead == 0) "索引 0" else "Set $firstRead"
+                    if (boot.inferredFromScmi && bootIndex != null && bootIndex in 2..7 && liveIndex == bootIndex) {
+                        Text(
+                            text = "SCMI 实测 Set $bootIndex 已生效 · SDAM2 已补写保持 Set $liveIndex",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.onGoodContainer,
+                        )
+                    } else {
+                        val msg = if (boot.inferredFromScmi && bootIndex == 1) {
+                            "重启后已掉档：上次写入 Set $previous，本次开机 SDAM（$observed）与 SCMI 实测均回落至 Set 1。可开启下方「开机自动补写」防掉档。"
+                        } else {
+                            "重启后读回不一致。上次写入 Set $previous，本次首次读回 $observed。若有原厂基线，将通过 SCMI 实测核对实际生效档位。"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = semantic.warnContainer,
+                            contentColor = semantic.onWarnContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = msg,
+                                modifier = Modifier.padding(12.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                     }
                 } else {
                     Text(
@@ -650,7 +709,8 @@ private fun AutoRestoreCard(
         ?: snapshot.bootCpussIndex?.takeIf { it in 2..7 }
         ?: sets.lastOrNull()?.setId
         ?: 2
-    var selectedTarget by remember(cfg.targetSet, sets) { mutableIntStateOf(defaultTarget) }
+    var selectedTarget by remember(defaultTarget, sets) { mutableIntStateOf(defaultTarget) }
+    val displayedTarget = if (cfg.enabled) (cfg.targetSet ?: selectedTarget) else selectedTarget
     var menuExpanded by remember { mutableStateOf(false) }
 
     val blockReason = when {
@@ -684,12 +744,16 @@ private fun AutoRestoreCard(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = "每次开机自动写入 Set（KSU 模块）",
+                        text = if (autoRestore.moduleInstalled) "每次开机自动补写 Set（KSU/Magisk 模块）" else "每次开机/关机自动补写 Set",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "针对断电或部分机型重置 SDAM2 导致的掉档（共用模块配置）",
+                        text = if (autoRestore.moduleInstalled) {
+                            "针对红米/小米等机型重启后重置 SDAM2 导致的掉档（开机 + 延迟复检）"
+                        } else {
+                            "针对重启后重置 SDAM2 导致的掉档（应用内广播触发，建议开启自启动或刷入 KSU/Magisk 模块）"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -754,7 +818,7 @@ private fun AutoRestoreCard(
                         onClick = { menuExpanded = true },
                         enabled = controlsEnabled && blockReason == null && !needsReview && sets.isNotEmpty(),
                     ) {
-                        Text("目标 Set $selectedTarget")
+                        Text("目标 Set $displayedTarget")
                     }
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                         for (profile in sets) {
@@ -762,9 +826,12 @@ private fun AutoRestoreCard(
                                 text = { Text("Set ${profile.setId}") },
                                 onClick = {
                                     menuExpanded = false
-                                    selectedTarget = profile.setId
                                     if (cfg.enabled) {
-                                        onUpdateAutoRestore(true, profile.setId)
+                                        if (profile.setId != cfg.targetSet) {
+                                            onUpdateAutoRestore(true, profile.setId)
+                                        }
+                                    } else {
+                                        selectedTarget = profile.setId
                                     }
                                 },
                             )
@@ -773,14 +840,14 @@ private fun AutoRestoreCard(
                 }
                 if (cfg.enabled) {
                     OutlinedButton(
-                        onClick = { onUpdateAutoRestore(false, selectedTarget) },
+                        onClick = { onUpdateAutoRestore(false, displayedTarget) },
                         enabled = controlsEnabled,
                     ) {
                         Text("关闭开机自动写")
                     }
                 } else {
                     Button(
-                        onClick = { onUpdateAutoRestore(true, selectedTarget) },
+                        onClick = { onUpdateAutoRestore(true, displayedTarget) },
                         enabled = controlsEnabled && blockReason == null,
                     ) {
                         Text("开启开机自动写")
@@ -820,6 +887,7 @@ private fun VoltageSetCard(
     measuredPdp0: ClusterVoltageStats?,
     measuredPdp1: ClusterVoltageStats?,
     estimate: SetDeviceEstimate?,
+    runningEstimate: SetDeviceEstimate?,
     canApply: Boolean,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
@@ -890,7 +958,7 @@ private fun VoltageSetCard(
             val hasDetails = profile.clus0.entries.isNotEmpty() || profile.clus1.entries.isNotEmpty() ||
                 profile.clus0.allCxMv != 0 || profile.clus1.allCxMv != 0 ||
                 profile.clus0.allMxMv != 0 || profile.clus1.allMxMv != 0 ||
-                limited0 > 0 || limited1 > 0
+                limited0 > 0 || limited1 > 0 || (estimate != null && runningEstimate != null && estimate.setId != runningEstimate.setId)
 
             if (hasDetails) {
                 Row(
@@ -929,6 +997,7 @@ private fun VoltageSetCard(
                         modifier = Modifier.padding(top = 2.dp),
                     ) {
                         HorizontalDivider(color = semantic.subtleBorder)
+                        SetSwitchPreview(estimate, runningEstimate)
                         ClusterDetailBlock("小核 PDP0 明细", profile.clus0, estimate?.clus0)
                         ClusterDetailBlock("大核 PDP1 明细", profile.clus1, estimate?.clus1)
                     }
@@ -1069,15 +1138,24 @@ private fun ClusterSummaryBox(
     }
 }
 
-private fun formatEstimateMicroNote(estimate: ClusterSetEstimate): String {
+internal fun formatEstimateMicroNote(estimate: ClusterSetEstimate): String {
+    val hasRoundingLoss = estimate.bins.any {
+        !it.clampedByFloor && !it.clampedByMonotonicity && it.deltaMv != it.cdbOffsetMv
+    }
     val notes = buildList {
+        if (estimate.loweredBins in 1 until estimate.totalBins) {
+            add("降压 ${estimate.loweredBins}/${estimate.totalBins} 档")
+        }
         if (estimate.floorClampedBins > 0) add("${estimate.floorClampedBins} 档触及下限")
         if (estimate.monotonicityClampedBins > 0) add("${estimate.monotonicityClampedBins} 档受单调限位")
         if (estimate.ceilingRiskBins > 0) add("${estimate.ceilingRiskBins} 档原厂顶上限")
     }
     return when {
         notes.isNotEmpty() -> notes.joinToString(" · ")
-        estimate.minDeltaMv < 0 -> "全 ${estimate.totalBins} 档按表定生效"
+        estimate.loweredBins == estimate.totalBins && !hasRoundingLoss -> "全 ${estimate.totalBins} 档按表定生效"
+        estimate.loweredBins == estimate.totalBins -> "全 ${estimate.totalBins} 档降压 · 4mV 步进收敛"
+        estimate.bins.any { it.cdbOffsetMv < 0 } -> "降压 0/${estimate.totalBins} 档 · 4mV 步进收敛"
+        estimate.maxDeltaMv > 0 -> "无降压频点（共 ${estimate.totalBins} 档）"
         else -> "保持原厂（共 ${estimate.totalBins} 档）"
     }
 }
@@ -1202,6 +1280,26 @@ private fun ClusterDetailBlock(
 }
 
 @Composable
+private fun SetSwitchPreview(target: SetDeviceEstimate?, running: SetDeviceEstimate?) {
+    if (target == null || running == null || target.setId == running.setId) return
+    val comparisons = remember(target, running) {
+        listOfNotNull(target.clus0?.compareWith(running.clus0), target.clus1?.compareWith(running.clus1))
+    }
+    if (comparisons.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text("相对本次开机 Set ${running.setId} 的同频 CX 变化（估算）", style = MaterialTheme.typography.labelMedium)
+        for (stats in comparisons) {
+            val cluster = if (stats.domain == 0) "小核" else "大核"
+            Text(
+                text = "$cluster ${formatRange(stats.minDeltaMv!!, stats.maxDeltaMv!!)} · " +
+                    "降低 ${stats.loweredBins} / 持平 ${stats.unchangedBins} / 升高 ${stats.raisedBins} 个频点",
+                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+            )
+        }
+    }
+}
+
+@Composable
 internal fun ApplySetConfirmDialog(
     snapshot: DeviceSnapshot,
     target: VoltageSetProfile,
@@ -1209,7 +1307,7 @@ internal fun ApplySetConfirmDialog(
     onDismiss: () -> Unit,
 ) {
     val semantic = LocalVoltSetColors.current
-    val globalIdx = snapshot.sdamGlobalIndex ?: 1
+    val globalIdx = snapshot.sdamGlobalIndex ?: return
     val rawDec = (target.setId shl 4) or globalIdx
     val targetHexByte = rawDec or 0x88
     val currentHex = snapshot.reg7151Hex?.uppercase(Locale.US)?.let { "0x$it" } ?: "--"
@@ -1225,13 +1323,15 @@ internal fun ApplySetConfirmDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "即将向 qcom_voltage_adj 写入十进制 $rawDec（CPUSS=${target.setId}, Global=$globalIdx），PMK8850 SDAM2 寄存器 0x7151 将从 $currentHex 变为 $targetHex。",
+                    text = "CPU 目标为 Set ${target.setId}，Global 保持 $globalIdx。SDAM2 0x7151 将从 $currentHex 变为 $targetHex。",
                     style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
                 )
 
-                Surface(
+                if (snapshot.pdpCdb == null) {
+                    Text("未读到固件档位表，可恢复默认 CPU 档位 Set 1。", style = MaterialTheme.typography.bodySmall)
+                } else Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth(),
@@ -1256,13 +1356,15 @@ internal fun ApplySetConfirmDialog(
                         if (estimate != null && (estimate.clus0 != null || estimate.clus1 != null)) {
                             val est0 = estimate.clus0?.let { formatRange(it.minDeltaMv, it.maxDeltaMv) } ?: "--"
                             val est1 = estimate.clus1?.let { formatRange(it.minDeltaMv, it.maxDeltaMv) } ?: "--"
+                            val anyLowered = (estimate.clus0?.minDeltaMv ?: 0) < 0 || (estimate.clus1?.minDeltaMv ?: 0) < 0
                             Text(
-                                text = "本机预计实降：小核 $est0 · 大核 $est1",
+                                text = "相对 Set 1 的 CX 估算：小核 $est0 · 大核 $est1",
                                 style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
                                 fontWeight = FontWeight.SemiBold,
-                                color = semantic.goodAccent,
+                                color = if (anyLowered) semantic.goodAccent else MaterialTheme.colorScheme.onSurface,
                             )
                         }
+                        SetSwitchPreview(estimate, snapshot.setEstimates[snapshot.bootCpussIndex])
                     }
                 }
 
@@ -1278,7 +1380,8 @@ internal fun ApplySetConfirmDialog(
                         ) {
                             if (snapshot.cdtStatus.key7Enabled) {
                                 Text(
-                                    text = "高风险：CDT Key 7 当前处于开启状态，会与 Set ${target.setId} 叠加降压，存在不开机/崩溃风险！",
+                                    text = if (target.setId == 1) "CDT Key 7 已开启。恢复 Set 1 只会重置 OEM 档位。"
+                                        else "CDT Key 7 已开启，可能与 Set ${target.setId} 叠加降压。上面的估算仅覆盖 OEM 档位。",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = semantic.onDangerContainer,
@@ -1354,7 +1457,8 @@ internal fun formatRange(minMv: Int, maxMv: Int): String =
     if (minMv == maxMv) {
         formatSignedMv(minMv)
     } else {
-        "$minMv ~ ${formatSignedMv(maxMv)}"
+        val minStr = if (minMv > 0) "+$minMv" else "$minMv"
+        "$minStr ~ ${formatSignedMv(maxMv)}"
     }
 
 internal fun formatFreqMhz(freqKhz: Long): String {
