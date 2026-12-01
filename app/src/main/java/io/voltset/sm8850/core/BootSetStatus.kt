@@ -28,6 +28,12 @@ data class BootSetStatus(
             ?: firstSdamIndex?.takeIf { it in 1..7 && !rebootReadbackMismatch }
             ?: scmiInferredIndex?.takeIf { it in 1..7 }
 
+    /** Use the SCMI inference when it is the only evidence or differs from the SDAM-based Set. */
+    internal val scmiSwitchReferenceIndex: Int?
+        get() = scmiInferredIndex?.takeIf {
+            firmwareIndex == null && it in 1..7 && (inferredFromScmi || it != runningIndex)
+        }
+
     /**
      * True when CPU is verified running an undervolt Set (2..7) via SCMI,
      * yet SDAM2 was cleared/reset by firmware/system without the user staging another Set this boot.

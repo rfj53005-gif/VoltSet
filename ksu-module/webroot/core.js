@@ -945,6 +945,11 @@
         : scmiInferredIndex !== null && scmiInferredIndex >= 1 && scmiInferredIndex <= 7
         ? scmiInferredIndex
         : null;
+    const scmiSwitchReferenceIndex =
+      firmwareIndex === null && Number.isInteger(scmiInferredIndex) && scmiInferredIndex >= 1 && scmiInferredIndex <= 7 &&
+        (inferredFromScmi || scmiInferredIndex !== runningIndex)
+        ? scmiInferredIndex
+        : null;
     function isSdamResetAfterBoot(liveSdamIndex) {
       if (firmwareIndex !== null || stagedThisBootIndex !== null || !inferredFromScmi) return false;
       if (runningIndex === null || runningIndex < 2 || runningIndex > 7) return false;
@@ -965,6 +970,7 @@
       rebootReadbackMismatch,
       inferredFromScmi,
       sdamUnappliedByFirmware,
+      scmiSwitchReferenceIndex,
       runningIndex,
       isSdamResetAfterBoot,
       pendingIndex,

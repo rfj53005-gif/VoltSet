@@ -15,6 +15,7 @@ class BootSetStatusTest {
 
         val afterReboot = BootSetStatus(6, 6, null, null)
         assertEquals(6, afterReboot.runningIndex)
+        assertNull(afterReboot.copy(scmiInferredIndex = 6).scmiSwitchReferenceIndex)
         assertFalse(afterReboot.rebootReadbackMismatch)
         assertNull(afterReboot.pendingIndex(6))
     }
@@ -38,8 +39,9 @@ class BootSetStatusTest {
         assertNull(unlocked.runningIndex)
         assertNull(unlocked.pendingIndex(0))
 
-        val locked = BootSetStatus(2, 6, null, 4)
+        val locked = BootSetStatus(2, 6, null, 4, scmiInferredIndex = 1)
         assertEquals(4, locked.runningIndex)
+        assertNull(locked.scmiSwitchReferenceIndex)
         assertNull(locked.pendingIndex(2))
     }
 
@@ -57,6 +59,7 @@ class BootSetStatusTest {
         assertTrue(resetToSet1.inferredFromScmi)
         assertFalse(resetToSet1.sdamUnappliedByFirmware)
         assertEquals(6, resetToSet1.runningIndex)
+        assertEquals(6, resetToSet1.scmiSwitchReferenceIndex)
         assertTrue(resetToSet1.isSdamResetAfterBoot(1))
         assertTrue(resetToSet1.isSdamResetAfterBoot(0))
         // Must not tell the user "Set 1 is staged pending reboot" when SDAM2 was cleared by system.
@@ -100,6 +103,7 @@ class BootSetStatusTest {
         assertFalse(unapplied.inferredFromScmi)
         assertTrue(unapplied.sdamUnappliedByFirmware)
         assertEquals(6, unapplied.runningIndex)
+        assertEquals(1, unapplied.scmiSwitchReferenceIndex)
         assertFalse(unapplied.isSdamResetAfterBoot(6))
     }
 }

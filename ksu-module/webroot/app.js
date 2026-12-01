@@ -2,7 +2,7 @@
   'use strict';
 
   const C = window.VoltSetCore;
-  const APP_VERSION = 'v0.6.2 (KSU WebUI)';
+  const APP_VERSION = 'v0.6.3 (KSU WebUI)';
   const RESOLVE_BUNDLE =
     'MOD=/data/adb/modules/voltset; [ -r "$MOD/backend/voltset.sh" ] || MOD=/data/adb/modules_update/voltset; BUNDLE="$MOD/backend"; SH="$BUNDLE/voltset.sh"';
   const POWER_RECORDS_FILE = '/data/adb/voltset/persistent/power-records.csv';
@@ -477,13 +477,17 @@
     if (backdrop) backdrop.classList.remove('open');
   }
 
-  function renderSetSwitchPreview(target, running) {
-    if (!target || !running || target.setId === running.setId) return '';
+  function renderSetSwitchPreview(target, snapshot) {
+    if (!target) return '';
+    const scmiIndex = snapshot.bootSet.scmiSwitchReferenceIndex ?? null;
+    const running = snapshot.setEstimates?.[scmiIndex ?? snapshot.bootCpussIndex];
+    if (!running || target.setId === running.setId) return '';
     const rows = [C.compareClusterEstimates(target.clus0, running.clus0), C.compareClusterEstimates(target.clus1, running.clus1)]
       .filter(Boolean)
       .map((s) => `<div class="tnum">${s.domain === 0 ? '小核' : '大核'} ${esc(C.formatRange(s.minDeltaMv, s.maxDeltaMv))} · 降低 ${s.loweredBins} / 持平 ${s.unchangedBins} / 升高 ${s.raisedBins} 个频点</div>`);
     if (!rows.length) return '';
-    return `<div class="subbox"><div class="label-xs">相对本次开机 Set ${running.setId} 的同频 CX 变化（估算）</div>${rows.join('')}</div>`;
+    const referenceLabel = scmiIndex !== null ? `SCMI 推定的 Set ${running.setId}` : `本次开机 Set ${running.setId}`;
+    return `<div class="subbox"><div class="label-xs">相对${referenceLabel} 的同频 CX 变化（估算）</div>${rows.join('')}</div>`;
   }
 
   function openApplyModal(setId) {
@@ -537,7 +541,7 @@
       <div class="title-md">确认写入 Set ${setId}</div>
       <div class="tnum">CPU 目标为 Set ${setId}，Global 保持 ${globalIdx}。SDAM2 0x7151 将从 ${esc(currentHex)} 变为 ${esc(targetHex)}。</div>
       ${rules}
-      ${renderSetSwitchPreview(est, snap.setEstimates?.[snap.bootCpussIndex])}
+      ${renderSetSwitchPreview(est, snap)}
       ${warnHtml}
       <div class="muted">注意：SDAM2 在正常重启与断电前都会保持，且 XBL 无死机看门狗自动回退；若新档位不稳定无法进系统，需长按电源硬重启或通过 9008/已备份方式排查。</div>
       <div class="row-between" style="justify-content:flex-end">
@@ -1037,7 +1041,7 @@
               ? `<details class="set-details" data-set-id="${p.setId}" ${openAttr}>
                   <summary>查看 pdp_cdb ${totalEntries > 0 ? `分频规则 ${totalEntries} 条` : '规则明细'}</summary>
                   <div class="detail-list">
-                    ${renderSetSwitchPreview(est, snap.setEstimates?.[snap.bootCpussIndex])}
+                    ${renderSetSwitchPreview(est, snap)}
                     ${renderClusterDetailBlock('小核 PDP0 明细', p.clus0, est ? est.clus0 : null)}
                     ${renderClusterDetailBlock('大核 PDP1 明细', p.clus1, est ? est.clus1 : null)}
                   </div>

@@ -321,7 +321,7 @@ function webUiPage(tab = 'power', snapshot = { bootCpussIndex: 6, systemProbe: {
   };
   const window = { VoltSetCore: C, addEventListener() {} };
   vm.runInNewContext(app.replace('  refresh();\n})();', [
-    '  window.testPage = { state, render, startQptMonitor, stopQptMonitor };',
+    '  window.testPage = { state, render, openApplyModal, startQptMonitor, stopQptMonitor };',
     '})();',
   ].join('\n')), { document, window, setTimeout, clearTimeout, setInterval, clearInterval, performance });
   const page = window.testPage;
@@ -363,6 +363,19 @@ test('WebUI previews against the boot Set and can confirm a stock reset after lo
   assert.equal(page.state.snapshot.sdamCpussIndex, 1);
   assert.equal(page.state.snapshot.sdamGlobalIndex, 1);
   assert.equal(readByte(), 0x99);
+});
+
+test('Set confirmation uses the SCMI reference when it disagrees with the boot SDAM readback', async () => {
+  const raw = fs.readFileSync(new URL('../../shared-fixtures/status-golden.txt', import.meta.url), 'utf8');
+  const golden = await C.buildDeviceSnapshot(raw);
+  const bootSet = C.computeBootSetStatus({ firstSdamIndex: 6, previousTargetIndex: 6, scmiInferredIndex: 1 });
+  const snap = C.enrichSnapshotHelpers({ ...golden, bootSet, bootCpussIndex: bootSet.runningIndex, sdamCpussIndex: 6 });
+  const { page, nodes } = webUiPage('sets', snap);
+  page.openApplyModal(4);
+  const html = nodes.get('modalContent').innerHTML;
+  assert.match(html, /相对SCMI 推定的 Set 1/);
+  assert.match(html, /小核 -36 mV · 降低 4 \/ 持平 0 \/ 升高 0/);
+  assert.doesNotMatch(html, /相对本次开机 Set 6/);
 });
 
 test('WebUI uses one spawn and updates QPT readings without replacing the controls', async () => {

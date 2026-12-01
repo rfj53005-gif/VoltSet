@@ -81,6 +81,7 @@ internal fun SetsScreen(
     modifier: Modifier = Modifier,
 ) {
     val sets = snapshot.pdpCdb?.sets.orEmpty()
+    val switchReference = snapshot.setSwitchReference()
     val pdp0Measured = remember(snapshot.voltageDiffRows) {
         ScmiPlanParser.summarizeByCluster(snapshot.voltageDiffRows, 0)
     }
@@ -208,7 +209,7 @@ internal fun SetsScreen(
                     measuredPdp0 = pdp0Measured.takeIf { isRunningSet && it.minDeltaMv != null && it.maxDeltaMv != null },
                     measuredPdp1 = pdp1Measured.takeIf { isRunningSet && it.minDeltaMv != null && it.maxDeltaMv != null },
                     estimate = snapshot.setEstimates[profile.setId],
-                    runningEstimate = snapshot.setEstimates[snapshot.bootCpussIndex],
+                    switchReference = switchReference,
                     canApply = state.controlsEnabled && snapshot.canSelectSet(profile.setId),
                     expanded = profile.setId in state.expandedSetIds,
                     onToggleExpand = { onToggleExpanded(profile.setId) },
@@ -887,7 +888,7 @@ private fun VoltageSetCard(
     measuredPdp0: ClusterVoltageStats?,
     measuredPdp1: ClusterVoltageStats?,
     estimate: SetDeviceEstimate?,
-    runningEstimate: SetDeviceEstimate?,
+    switchReference: SetSwitchReference?,
     canApply: Boolean,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
@@ -958,7 +959,8 @@ private fun VoltageSetCard(
             val hasDetails = profile.clus0.entries.isNotEmpty() || profile.clus1.entries.isNotEmpty() ||
                 profile.clus0.allCxMv != 0 || profile.clus1.allCxMv != 0 ||
                 profile.clus0.allMxMv != 0 || profile.clus1.allMxMv != 0 ||
-                limited0 > 0 || limited1 > 0 || (estimate != null && runningEstimate != null && estimate.setId != runningEstimate.setId)
+                limited0 > 0 || limited1 > 0 ||
+                (estimate != null && switchReference != null && estimate.setId != switchReference.estimate.setId)
 
             if (hasDetails) {
                 Row(
@@ -997,7 +999,7 @@ private fun VoltageSetCard(
                         modifier = Modifier.padding(top = 2.dp),
                     ) {
                         HorizontalDivider(color = semantic.subtleBorder)
-                        SetSwitchPreview(estimate, runningEstimate)
+                        SetSwitchPreview(estimate, switchReference)
                         ClusterDetailBlock("小核 PDP0 明细", profile.clus0, estimate?.clus0)
                         ClusterDetailBlock("大核 PDP1 明细", profile.clus1, estimate?.clus1)
                     }
@@ -1279,15 +1281,26 @@ private fun ClusterDetailBlock(
     }
 }
 
+private data class SetSwitchReference(val estimate: SetDeviceEstimate, val fromScmi: Boolean)
+
+private fun DeviceSnapshot.setSwitchReference(): SetSwitchReference? {
+    val scmiIndex = bootSet.scmiSwitchReferenceIndex
+    val estimate = setEstimates[scmiIndex ?: bootCpussIndex] ?: return null
+    return SetSwitchReference(estimate, fromScmi = scmiIndex != null)
+}
+
 @Composable
-private fun SetSwitchPreview(target: SetDeviceEstimate?, running: SetDeviceEstimate?) {
-    if (target == null || running == null || target.setId == running.setId) return
+private fun SetSwitchPreview(target: SetDeviceEstimate?, reference: SetSwitchReference?) {
+    if (target == null || reference == null) return
+    val running = reference.estimate
+    if (target.setId == running.setId) return
     val comparisons = remember(target, running) {
         listOfNotNull(target.clus0?.compareWith(running.clus0), target.clus1?.compareWith(running.clus1))
     }
     if (comparisons.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text("相对本次开机 Set ${running.setId} 的同频 CX 变化（估算）", style = MaterialTheme.typography.labelMedium)
+        val referenceLabel = if (reference.fromScmi) "SCMI 推定的 Set ${running.setId}" else "本次开机 Set ${running.setId}"
+        Text("相对$referenceLabel 的同频 CX 变化（估算）", style = MaterialTheme.typography.labelMedium)
         for (stats in comparisons) {
             val cluster = if (stats.domain == 0) "小核" else "大核"
             Text(
@@ -1364,7 +1377,7 @@ internal fun ApplySetConfirmDialog(
                                 color = if (anyLowered) semantic.goodAccent else MaterialTheme.colorScheme.onSurface,
                             )
                         }
-                        SetSwitchPreview(estimate, snapshot.setEstimates[snapshot.bootCpussIndex])
+                        SetSwitchPreview(estimate, snapshot.setSwitchReference())
                     }
                 }
 
