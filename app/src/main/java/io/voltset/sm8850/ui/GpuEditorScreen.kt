@@ -3,8 +3,13 @@ package io.voltset.sm8850.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Typeface
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,9 +22,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -42,12 +49,23 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.voltset.sm8850.GpuEditorState
 import io.voltset.sm8850.GpuEditorViewModel
 import io.voltset.sm8850.GpuExportResult
@@ -58,8 +76,11 @@ import io.voltset.sm8850.core.GpuLevelValue
 import io.voltset.sm8850.core.GpuRow
 import io.voltset.sm8850.core.GpuTableId
 import io.voltset.sm8850.core.GpuVendorBoot
-import io.voltset.sm8850.core.GpuVoltageEstimate
+import io.voltset.sm8850.core.GpuVoltageCorners
 import io.voltset.sm8850.core.GpuVoltageScore
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import java.math.BigDecimal
 import java.util.Locale
 
@@ -205,13 +226,14 @@ internal fun GpuEditorScreen(
                         )
                     }
                     item {
-                        val draftEstimate = draftScore?.estimate
-                        val estimate = draftEstimate ?: sourceScore?.estimate
-                        if (estimate != null) {
-                            VoltageCurveComparison(estimate, if (draftEstimate != null) "草稿" else "当前镜像")
-                        } else {
-                            Curve(sourceRows, rows)
-                        }
+                        GpuVoltageCurveCard(
+                            binIndex = bin.index,
+                            sourceRows = sourceRows,
+                            draftRows = rows,
+                            stockLevels = stockLevels,
+                            voltageCorners = voltageCorners,
+                            referenceCorners = reference?.corners,
+                        )
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             TextButton(onClick = { batchShifting = true }, enabled = state.editable) {
                                 Text("批量调压")
@@ -512,67 +534,758 @@ private fun VoltageScoreValue(title: String, score: Double?, coverage: String, m
     }
 }
 
+private data class CurveChartPoint(
+    val freqHz: Long,
+    val labelMhz: String,
+    val stockReq: Long?,
+    val stockEff: Int?,
+    val stockRank: Int?,
+    val sourceReq: Long?,
+    val sourceEff: Int?,
+    val sourceRank: Int?,
+    val activeReq: Long,
+    val activeEff: Int,
+    val activeRank: Int?,
+)
+
 @Composable
-private fun VoltageCurveComparison(estimate: GpuVoltageEstimate, currentLabel: String) {
-    val segments = estimate.referenceCurve + estimate.currentCurve
-    if (segments.isEmpty()) return
-    val minHz = segments.minOf { it.startHz }
-    val maxHz = segments.maxOf { it.endHz }
-    val minRank = segments.minOf { minOf(it.startRank, it.endRank) }
-    val maxRank = segments.maxOf { maxOf(it.startRank, it.endRank) }
-    val referenceColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val currentColor = MaterialTheme.colorScheme.primary
-    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("原厂基准", color = referenceColor, style = MaterialTheme.typography.labelSmall)
-        Text(currentLabel, color = currentColor, style = MaterialTheme.typography.labelSmall)
+private fun GpuVoltageCurveCard(
+    binIndex: Int,
+    sourceRows: List<GpuRow>,
+    draftRows: List<GpuRow>,
+    stockLevels: Map<Long, Long>?,
+    voltageCorners: GpuVoltageCorners?,
+    referenceCorners: GpuVoltageCorners?,
+) {
+    val corners = voltageCorners ?: referenceCorners
+    val activeRows = remember(draftRows) {
+        draftRows.map { it.value }.filter { it.frequencyHz > 0L }.sortedBy { it.frequencyHz }
     }
-    Text("横轴为有效 GFX 档位顺序 · 纵轴为频率（MHz）", style = MaterialTheme.typography.labelSmall)
-    Canvas(Modifier.fillMaxWidth().height(88.dp).padding(8.dp)) {
-        fun point(hz: Long, rank: Int) = Offset(
-            (rank - minRank).toFloat() / (maxRank - minRank).coerceAtLeast(1) * size.width,
-            size.height - (hz - minHz).toFloat() / (maxHz - minHz).coerceAtLeast(1) * size.height,
-        )
-        for (segment in estimate.currentCurve) {
-            drawLine(currentColor, point(segment.startHz, segment.startRank), point(segment.endHz, segment.endRank), 2.dp.toPx())
-        }
-        val dashed = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 3.dp.toPx()))
-        for (segment in estimate.referenceCurve) {
-            drawLine(
-                referenceColor, point(segment.startHz, segment.startRank), point(segment.endHz, segment.endRank),
-                strokeWidth = 2.dp.toPx(), pathEffect = dashed,
+    if (activeRows.size < 2) return
+
+    val hasDraftChanges = remember(sourceRows, draftRows) {
+        draftRows.map { it.value.frequencyHz to it.value.voltageLevel } !=
+            sourceRows.map { it.value.frequencyHz to it.value.voltageLevel }
+    }
+    val sourceByFreq = remember(sourceRows) {
+        sourceRows.map { it.value }.filter { it.frequencyHz > 0L }.associateBy { it.frequencyHz }
+    }
+
+    val points = remember(activeRows, sourceByFreq, stockLevels, corners) {
+        activeRows.map { active ->
+            val hz = active.frequencyHz
+            val stkReq = stockLevels?.get(hz)
+            val stkResolved = stkReq?.let { corners?.resolve(it) }
+            val srcReq = sourceByFreq[hz]?.voltageLevel
+            val srcResolved = srcReq?.let { corners?.resolve(it) }
+            val actResolved = corners?.resolve(active.voltageLevel)
+            CurveChartPoint(
+                freqHz = hz,
+                labelMhz = mhz(hz),
+                stockReq = stkReq,
+                stockEff = stkResolved?.level ?: stkReq?.toInt(),
+                stockRank = stkResolved?.index?.plus(1),
+                sourceReq = srcReq,
+                sourceEff = srcResolved?.level ?: srcReq?.toInt(),
+                sourceRank = srcResolved?.index?.plus(1),
+                activeReq = active.voltageLevel,
+                activeEff = actResolved?.level ?: active.voltageLevel.toInt(),
+                activeRank = actResolved?.index?.plus(1),
             )
         }
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text("${mhz(minHz)} MHz · GFX #$minRank", style = MaterialTheme.typography.labelSmall)
-        Text("${mhz(maxHz)} MHz · GFX #$maxRank", style = MaterialTheme.typography.labelSmall)
+
+    val hasStockCurve = remember(points) { points.count { it.stockEff != null } >= 2 }
+    val supportsRankMode = remember(points, corners) {
+        corners != null && points.all { it.activeRank != null }
+    }
+
+    var rankMode by rememberSaveable(supportsRankMode) { mutableStateOf(supportsRankMode) }
+    val effectiveRankMode = rankMode && supportsRankMode
+    var selectedIndex by remember(binIndex, points.size) { mutableIntStateOf(points.lastIndex) }
+    val safeIndex = selectedIndex.coerceIn(0, points.lastIndex)
+    val selected = points[safeIndex]
+
+    val semantic = LocalVoltSetColors.current
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val surfaceContainer = MaterialTheme.colorScheme.surfaceContainer
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val baselineColor = Color(0xFFD97706) // crisp warm amber for reference curve
+    val activeColor = semantic.goodAccent // vibrant emerald for undervolted curve
+    val sourceOverlayColor = MaterialTheme.colorScheme.primary
+    val activeLabel = if (hasDraftChanges) "草稿" else "当前镜像"
+    val baselineLabel = if (hasStockCurve) "原厂基准" else "当前镜像"
+
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = surfaceColor,
+        border = BorderStroke(1.dp, semantic.subtleBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // Header + mode toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "GPU 频压曲线（${points.size} 档）",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (supportsRankMode) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        CurveModePill(
+                            text = "按档位",
+                            selected = effectiveRankMode,
+                            onClick = { rankMode = true },
+                        )
+                        CurveModePill(
+                            text = "按数值",
+                            selected = !effectiveRankMode,
+                            onClick = { rankMode = false },
+                        )
+                    }
+                }
+            }
+
+            // Compact legend row
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (hasStockCurve) {
+                    CurveLegendItem(color = baselineColor, label = "原厂基准")
+                } else if (hasDraftChanges) {
+                    CurveLegendItem(color = baselineColor, label = "当前镜像")
+                }
+                if (hasStockCurve && hasDraftChanges) {
+                    CurveLegendItem(color = sourceOverlayColor, label = "当前镜像", dashed = true)
+                }
+                CurveLegendItem(color = activeColor, label = activeLabel)
+            }
+
+            // Interactive readout strip for selected frequency
+            val baseRank = if (hasStockCurve) selected.stockRank else selected.sourceRank
+            val baseEff = if (hasStockCurve) selected.stockEff else selected.sourceEff
+            val dropSteps = if (baseRank != null && selected.activeRank != null) {
+                baseRank - selected.activeRank
+            } else null
+            val badgeText = when {
+                dropSteps != null && dropSteps > 0 -> "降 $dropSteps 档"
+                dropSteps != null && dropSteps < 0 -> "升 ${-dropSteps} 档"
+                dropSteps == 0 -> "同档"
+                else -> null
+            }
+            val (badgeBg, badgeFg) = when {
+                dropSteps != null && dropSteps > 0 -> semantic.goodContainer to semantic.onGoodContainer
+                dropSteps != null && dropSteps < 0 -> semantic.warnContainer to semantic.onWarnContainer
+                else -> surfaceColor to onSurfaceVariant
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = surfaceContainer,
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "${selected.labelMhz} MHz",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            badgeText?.let {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(badgeBg)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = it,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = badgeFg,
+                                    )
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            CurveStepButton(
+                                label = "▼",
+                                enabled = safeIndex > 0,
+                                onClick = { selectedIndex = (safeIndex - 1).coerceAtLeast(0) },
+                            )
+                            CurveStepButton(
+                                label = "▲",
+                                enabled = safeIndex < points.lastIndex,
+                                onClick = { selectedIndex = (safeIndex + 1).coerceAtMost(points.lastIndex) },
+                            )
+                        }
+                    }
+                    val detailLine = buildString {
+                        if (baseEff != null && (hasStockCurve || hasDraftChanges)) {
+                            append(baselineLabel)
+                            append(' ')
+                            append(baseEff)
+                            baseRank?.let { append(" (L$it)") }
+                            append(" → ")
+                        }
+                        append(activeLabel)
+                        append(' ')
+                        append(selected.activeEff)
+                        selected.activeRank?.let { append(" (L$it)") }
+                        if (selected.activeReq.toInt() != selected.activeEff) {
+                            append(" · 请求 ${selected.activeReq}")
+                        }
+                    }
+                    Text(
+                        text = detailLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Interactive Canvas chart: X-axis = Voltage corner, Y-axis = Every GPU frequency (MHz)
+            val density = LocalDensity.current
+            val yLabelPaintNormal = remember(onSurfaceVariant, density, points.size) {
+                AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = onSurfaceVariant.toArgb()
+                    textSize = with(density) { (if (points.size >= 20) 9.5f else 10.5f).sp.toPx() }
+                    textAlign = AndroidPaint.Align.RIGHT
+                    typeface = Typeface.MONOSPACE
+                }
+            }
+            val yLabelPaintActive = remember(onSurface, density, points.size) {
+                AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = onSurface.toArgb()
+                    textSize = with(density) { (if (points.size >= 20) 10f else 11f).sp.toPx() }
+                    textAlign = AndroidPaint.Align.RIGHT
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                }
+            }
+            val xLabelPaint = remember(onSurfaceVariant, density, effectiveRankMode) {
+                AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = onSurfaceVariant.toArgb()
+                    textSize = with(density) { (if (effectiveRankMode) 9.5f else 10.5f).sp.toPx() }
+                    textAlign = if (effectiveRankMode) AndroidPaint.Align.RIGHT else AndroidPaint.Align.CENTER
+                    typeface = Typeface.MONOSPACE
+                }
+            }
+
+            val padLeftPx = with(density) { 44.dp.toPx() }
+            val padRightPx = with(density) { 14.dp.toPx() }
+            val padTopPx = with(density) { 12.dp.toPx() }
+            val padBottomPx = with(density) { (if (effectiveRankMode) 42.dp else 26.dp).toPx() }
+            val chartHeightDp = (points.size * 16 + if (effectiveRankMode) 58 else 42).coerceIn(240, 420).dp
+
+            val curveSeries = remember(points, effectiveRankMode, hasStockCurve, hasDraftChanges) {
+                val rawActive = mutableListOf<Pair<Int, Float>>()
+                val rawBase = mutableListOf<Pair<Int, Float>>()
+                val rawSource = mutableListOf<Pair<Int, Float>>()
+                points.forEachIndexed { i, p ->
+                    val actVal = if (effectiveRankMode) p.activeRank?.toFloat() else p.activeEff.toFloat()
+                    if (actVal != null) rawActive += i to actVal
+
+                    val baseVal = if (hasStockCurve) {
+                        if (effectiveRankMode) p.stockRank?.toFloat() else p.stockEff?.toFloat()
+                    } else if (hasDraftChanges) {
+                        if (effectiveRankMode) p.sourceRank?.toFloat() else p.sourceEff?.toFloat()
+                    } else null
+                    if (baseVal != null) rawBase += i to baseVal
+
+                    if (hasStockCurve && hasDraftChanges) {
+                        val srcVal = if (effectiveRankMode) p.sourceRank?.toFloat() else p.sourceEff?.toFloat()
+                        if (srcVal != null) rawSource += i to srcVal
+                    }
+                }
+
+                val fitBase = fitSmoothSeries(rawBase)
+                val fitSource = fitSmoothSeries(rawSource)
+                var fitActive = fitSmoothSeries(rawActive)
+
+                // Keep fitted undervolt/overvolt curve from falsely crossing baseline when raw data never crosses
+                val rawBaseMap = rawBase.toMap()
+                val rawActMap = rawActive.toMap()
+                val fitBaseMap = fitBase.toMap()
+                val shared = points.indices.filter { it in rawBaseMap && it in rawActMap && it in fitBaseMap }
+                if (shared.isNotEmpty()) {
+                    val allLe = shared.all { rawActMap.getValue(it) <= rawBaseMap.getValue(it) }
+                    val allGe = shared.all { rawActMap.getValue(it) >= rawBaseMap.getValue(it) }
+                    if (allLe) {
+                        fitActive = fitActive.map { (idx, v) ->
+                            val bv = fitBaseMap[idx]
+                            idx to if (bv != null) minOf(v, bv) else v
+                        }
+                    } else if (allGe) {
+                        fitActive = fitActive.map { (idx, v) ->
+                            val bv = fitBaseMap[idx]
+                            idx to if (bv != null) maxOf(v, bv) else v
+                        }
+                    }
+                }
+
+                FittedCurveSeries(
+                    rawBase = rawBase,
+                    rawActive = rawActive,
+                    fitBase = fitBase,
+                    fitSource = fitSource,
+                    fitActive = fitActive,
+                )
+            }
+
+            fun pickNearestRow(touchY: Float, totalHeight: Float) {
+                val ch = (totalHeight - padTopPx - padBottomPx).coerceAtLeast(1f)
+                val raw = ((padTopPx + ch - touchY) / ch) * (points.size - 1)
+                selectedIndex = raw.roundToInt().coerceIn(0, points.lastIndex)
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(chartHeightDp)
+                    .pointerInput(points.size, padTopPx, padBottomPx) {
+                        detectTapGestures { offset ->
+                            pickNearestRow(offset.y, size.height.toFloat())
+                        }
+                    },
+            ) {
+                val cw = (size.width - padLeftPx - padRightPx).coerceAtLeast(1f)
+                val ch = (size.height - padTopPx - padBottomPx).coerceAtLeast(1f)
+                fun yOf(i: Int): Float = padTopPx + ch - (i.toFloat() / (points.size - 1)) * ch
+
+                val allX = buildList {
+                    for ((_, v) in curveSeries.rawActive) add(v)
+                    for ((_, v) in curveSeries.rawBase) add(v)
+                    for ((_, v) in curveSeries.fitActive) add(v)
+                    for ((_, v) in curveSeries.fitBase) add(v)
+                }
+                val rawMinX = allX.minOrNull() ?: 0f
+                val rawMaxX = allX.maxOrNull() ?: 1f
+                val spanX = (rawMaxX - rawMinX).coerceAtLeast(1f)
+                val minX = rawMinX - spanX * 0.05f
+                val maxX = rawMaxX + spanX * 0.06f
+                fun xOf(v: Float): Float = padLeftPx + ((v - minX) / (maxX - minX)) * cw
+
+                val axisY = padTopPx + ch
+                val dashedGrid = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()))
+
+                // Vertical dashed gridlines + X-axis voltage corner labels
+                val xTicks: List<Pair<Float, String>> = if (effectiveRankMode && corners != null) {
+                    val avail = corners.availableLevels
+                    val loRank = rawMinX.roundToInt().coerceAtLeast(1)
+                    val hiRank = rawMaxX.roundToInt().coerceAtMost(avail.size)
+                    val count = 5
+                    (0..count).map { step ->
+                        val r = (loRank + (hiRank - loRank) * step / count.toFloat()).roundToInt()
+                            .coerceIn(1, avail.size)
+                        r.toFloat() to "L$r(${avail[r - 1]})"
+                    }.distinctBy { it.first }
+                } else {
+                    val count = 5
+                    (0..count).map { step ->
+                        val v = rawMinX + spanX * step / count.toFloat()
+                        v to v.roundToInt().toString()
+                    }.distinctBy { it.second }
+                }
+
+                for ((xv, label) in xTicks) {
+                    val x = xOf(xv)
+                    drawLine(
+                        color = gridColor.copy(alpha = 0.55f),
+                        start = Offset(x, padTopPx),
+                        end = Offset(x, axisY),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = dashedGrid,
+                    )
+                    drawLine(
+                        color = onSurfaceVariant.copy(alpha = 0.55f),
+                        start = Offset(x, axisY),
+                        end = Offset(x, axisY + 3.dp.toPx()),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                    if (effectiveRankMode) {
+                        val labelY = axisY + 12.dp.toPx()
+                        drawContext.canvas.nativeCanvas.apply {
+                            save()
+                            rotate(-32f, x, labelY)
+                            drawText(label, x + 4.dp.toPx(), labelY, xLabelPaint)
+                            restore()
+                        }
+                    } else {
+                        drawContext.canvas.nativeCanvas.drawText(
+                            label,
+                            x,
+                            axisY + 15.dp.toPx(),
+                            xLabelPaint,
+                        )
+                    }
+                }
+
+                // Axes baselines
+                drawLine(
+                    color = gridColor,
+                    start = Offset(padLeftPx, padTopPx),
+                    end = Offset(padLeftPx, axisY),
+                    strokeWidth = 1.dp.toPx(),
+                )
+                drawLine(
+                    color = gridColor,
+                    start = Offset(padLeftPx, axisY),
+                    end = Offset(size.width - padRightPx, axisY),
+                    strokeWidth = 1.dp.toPx(),
+                )
+
+                // Every single GPU frequency row: horizontal subtle guide + crisp Y-axis label
+                points.forEachIndexed { i, p ->
+                    val y = yOf(i)
+                    drawLine(
+                        color = gridColor.copy(alpha = 0.28f),
+                        start = Offset(padLeftPx, y),
+                        end = Offset(size.width - padRightPx, y),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                    drawLine(
+                        color = onSurfaceVariant.copy(alpha = 0.55f),
+                        start = Offset(padLeftPx - 3.dp.toPx(), y),
+                        end = Offset(padLeftPx, y),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                    val paint = if (i == safeIndex) yLabelPaintActive else yLabelPaintNormal
+                    drawContext.canvas.nativeCanvas.drawText(
+                        p.labelMhz,
+                        padLeftPx - 6.dp.toPx(),
+                        y + paint.textSize * 0.35f,
+                        paint,
+                    )
+                }
+
+                // Map fitted & raw series into screen coordinates (X = voltage, Y = frequency)
+                val baseFitPts = curveSeries.fitBase.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                val sourceFitPts = curveSeries.fitSource.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                val activeFitPts = curveSeries.fitActive.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                val baseRealPts = curveSeries.rawBase.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                val activeRealPts = curveSeries.rawActive.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+
+                // Smooth shaded undervolt band between fitted baseline and fitted active curves
+                val baseFitByIdx = baseFitPts.toMap()
+                val actFitByIdx = activeFitPts.toMap()
+                val sharedIndices = points.indices.filter { it in baseFitByIdx && it in actFitByIdx }
+                if (sharedIndices.size >= 2) {
+                    val sharedBase = sharedIndices.map { baseFitByIdx.getValue(it) }
+                    val sharedAct = sharedIndices.map { actFitByIdx.getValue(it) }
+                    val baseSegs = buildMonotoneCubicSegments(sharedBase)
+                    val actSegs = buildMonotoneCubicSegments(sharedAct)
+                    val fillPath = Path().apply {
+                        moveTo(sharedBase.first().x, sharedBase.first().y)
+                        for ((c1, c2, pNext) in baseSegs) {
+                            cubicTo(c1.x, c1.y, c2.x, c2.y, pNext.x, pNext.y)
+                        }
+                        lineTo(sharedAct.last().x, sharedAct.last().y)
+                        for (k in actSegs.lastIndex downTo 0) {
+                            val (c1, c2, _) = actSegs[k]
+                            val pPrev = sharedAct[k]
+                            cubicTo(c2.x, c2.y, c1.x, c1.y, pPrev.x, pPrev.y)
+                        }
+                        close()
+                    }
+                    drawPath(fillPath, color = activeColor.copy(alpha = 0.14f))
+                }
+
+                // Horizontal active crosshair for selected frequency
+                val guideY = yOf(safeIndex)
+                drawLine(
+                    color = onSurfaceVariant.copy(alpha = 0.65f),
+                    start = Offset(padLeftPx, guideY),
+                    end = Offset(size.width - padRightPx, guideY),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
+                )
+
+                fun drawSmoothCurve(coords: List<Pair<Int, Offset>>, color: Color, widthDp: Float, effect: PathEffect? = null) {
+                    if (coords.size < 2) return
+                    val pts = coords.map { it.second }
+                    val segs = buildMonotoneCubicSegments(pts)
+                    val path = Path().apply {
+                        moveTo(pts.first().x, pts.first().y)
+                        for ((c1, c2, pNext) in segs) {
+                            cubicTo(c1.x, c1.y, c2.x, c2.y, pNext.x, pNext.y)
+                        }
+                    }
+                    drawPath(
+                        path = path,
+                        color = color,
+                        style = Stroke(
+                            width = widthDp.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round,
+                            pathEffect = effect,
+                        ),
+                    )
+                }
+
+                // Draw smooth fitted curves: baseline -> optional flashed-source overlay -> active
+                drawSmoothCurve(baseFitPts, baselineColor, 2.0f)
+                if (sourceFitPts.size >= 2) {
+                    drawSmoothCurve(
+                        sourceFitPts,
+                        sourceOverlayColor.copy(alpha = 0.75f),
+                        1.8f,
+                        PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 3.dp.toPx())),
+                    )
+                }
+                drawSmoothCurve(activeFitPts, activeColor, 2.5f)
+
+                // Draw subtle actual discrete scatter points, with crisp highlight on selected frequency
+                for ((idx, pt) in baseRealPts) {
+                    if (idx == safeIndex) continue
+                    val r = 2.0.dp.toPx()
+                    drawCircle(color = surfaceColor.copy(alpha = 0.85f), radius = r + 0.8.dp.toPx(), center = pt)
+                    drawCircle(color = baselineColor.copy(alpha = 0.60f), radius = r, center = pt)
+                }
+                for ((idx, pt) in activeRealPts) {
+                    if (idx == safeIndex) continue
+                    val r = 2.2.dp.toPx()
+                    drawCircle(color = surfaceColor.copy(alpha = 0.85f), radius = r + 0.8.dp.toPx(), center = pt)
+                    drawCircle(color = activeColor.copy(alpha = 0.65f), radius = r, center = pt)
+                }
+                baseRealPts.firstOrNull { it.first == safeIndex }?.second?.let { pt ->
+                    val r = 4.2.dp.toPx()
+                    drawCircle(color = surfaceColor, radius = r + 1.4.dp.toPx(), center = pt)
+                    drawCircle(color = baselineColor, radius = r, center = pt)
+                }
+                activeRealPts.firstOrNull { it.first == safeIndex }?.second?.let { pt ->
+                    val r = 4.8.dp.toPx()
+                    drawCircle(color = surfaceColor, radius = r + 1.4.dp.toPx(), center = pt)
+                    drawCircle(color = activeColor, radius = r, center = pt)
+                }
+            }
+
+            Text(
+                text = "平滑拟合曲线 + 实测散点 · 点击频点行或 ▲▼ 查看详情（纵轴：MHz · 横轴：GFX 电压档，越靠左电压越低）",
+                style = MaterialTheme.typography.labelSmall,
+                color = onSurfaceVariant,
+            )
+        }
+    }
+}
+
+private data class FittedCurveSeries(
+    val rawBase: List<Pair<Int, Float>>,
+    val rawActive: List<Pair<Int, Float>>,
+    val fitBase: List<Pair<Int, Float>>,
+    val fitSource: List<Pair<Int, Float>>,
+    val fitActive: List<Pair<Int, Float>>,
+)
+
+/**
+ * Endpoint-anchored Whittaker smoothing spline (second-difference penalty) that converts stepped
+ * hardware voltage corners into a smooth monotonic trend curve across any number of frequency tiers.
+ */
+private fun fitSmoothSeries(series: List<Pair<Int, Float>>): List<Pair<Int, Float>> {
+    val n = series.size
+    if (n <= 2) return series
+    val vals = DoubleArray(n) { series[it].second.toDouble() }
+    val lam = (2.5 * (n / 18.0) * (n / 18.0)).coerceIn(0.6, 6.0)
+    val endWeight = 8.0
+
+    val a = Array(n) { DoubleArray(n) }
+    val b = DoubleArray(n)
+    for (i in 0 until n) {
+        val w = if (i == 0 || i == n - 1) endWeight else 1.0
+        a[i][i] += w
+        b[i] = w * vals[i]
+    }
+    for (i in 1 until n - 1) {
+        val idx = intArrayOf(i - 1, i, i + 1)
+        val c = doubleArrayOf(1.0, -2.0, 1.0)
+        for (r in 0..2) {
+            for (col in 0..2) {
+                a[idx[r]][idx[col]] += lam * c[r] * c[col]
+            }
+        }
+    }
+
+    // Gaussian elimination with partial pivoting
+    for (k in 0 until n) {
+        var piv = k
+        var maxAbs = abs(a[k][k])
+        for (r in k + 1 until n) {
+            val v = abs(a[r][k])
+            if (v > maxAbs) {
+                maxAbs = v
+                piv = r
+            }
+        }
+        if (maxAbs < 1e-12) return series
+        if (piv != k) {
+            val tmpRow = a[k]
+            a[k] = a[piv]
+            a[piv] = tmpRow
+            val tmpB = b[k]
+            b[k] = b[piv]
+            b[piv] = tmpB
+        }
+        val diag = a[k][k]
+        for (r in k + 1 until n) {
+            val factor = a[r][k] / diag
+            if (factor == 0.0) continue
+            for (c in k until n) {
+                a[r][c] -= factor * a[k][c]
+            }
+            b[r] -= factor * b[k]
+        }
+    }
+
+    val z = DoubleArray(n)
+    for (i in n - 1 downTo 0) {
+        var sum = b[i]
+        for (j in i + 1 until n) sum -= a[i][j] * z[j]
+        z[i] = sum / a[i][i]
+    }
+
+    var lo = vals[0]
+    var hi = vals[0]
+    for (v in vals) {
+        if (v < lo) lo = v
+        if (v > hi) hi = v
+    }
+    for (i in 0 until n) {
+        z[i] = z[i].coerceIn(lo, hi)
+    }
+
+    val nonDecreasing = (0 until n - 1).all { vals[it] <= vals[it + 1] }
+    val nonIncreasing = (0 until n - 1).all { vals[it] >= vals[it + 1] }
+    if (nonDecreasing) {
+        for (i in 1 until n) if (z[i] < z[i - 1]) z[i] = z[i - 1]
+    } else if (nonIncreasing) {
+        for (i in 1 until n) if (z[i] > z[i - 1]) z[i] = z[i - 1]
+    }
+
+    return List(n) { i -> series[i].first to z[i].toFloat() }
+}
+
+/**
+ * Fritsch-Carlson monotone cubic Hermite spline parameterized along strictly monotonic Y,
+ * returning cubic Bezier segments (c1, c2, endPoint) with C1 continuity and zero X overshoot.
+ */
+private fun buildMonotoneCubicSegments(points: List<Offset>): List<Triple<Offset, Offset, Offset>> {
+    val n = points.size
+    if (n < 2) return emptyList()
+    val dy = FloatArray(n - 1) { points[it + 1].y - points[it].y }
+    val d = FloatArray(n - 1) { i ->
+        if (abs(dy[i]) < 1e-5f) 0f else (points[i + 1].x - points[i].x) / dy[i]
+    }
+    val m = FloatArray(n)
+    m[0] = d[0]
+    m[n - 1] = d[n - 2]
+    for (i in 1 until n - 1) {
+        if (d[i - 1] * d[i] <= 0f) {
+            m[i] = 0f
+        } else {
+            val h0 = abs(dy[i - 1])
+            val h1 = abs(dy[i])
+            val w1 = 2f * h1 + h0
+            val w2 = h1 + 2f * h0
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+        }
+    }
+    for (i in 0 until n - 1) {
+        if (abs(d[i]) < 1e-6f) {
+            m[i] = 0f
+            m[i + 1] = 0f
+        } else {
+            val alpha = m[i] / d[i]
+            val beta = m[i + 1] / d[i]
+            val sq = alpha * alpha + beta * beta
+            if (sq > 9f) {
+                val tau = 3f / sqrt(sq)
+                m[i] = tau * alpha * d[i]
+                m[i + 1] = tau * beta * d[i]
+            }
+        }
+    }
+    return List(n - 1) { i ->
+        val p0 = points[i]
+        val p1 = points[i + 1]
+        val segDy = dy[i]
+        val c1 = Offset(p0.x + m[i] * segDy / 3f, p0.y + segDy / 3f)
+        val c2 = Offset(p1.x - m[i + 1] * segDy / 3f, p1.y - segDy / 3f)
+        Triple(c1, c2, p1)
     }
 }
 
 @Composable
-private fun Curve(source: List<GpuRow>, draft: List<GpuRow>) {
-    val original = source.map { it.value }.filter { it.frequencyHz > 0 }
-    val edited = draft.map { it.value }.filter { it.frequencyHz > 0 }
-    val values = original + edited
-    if (values.size < 4) return
-    val loHz = values.minOf { it.frequencyHz }
-    val hiHz = values.maxOf { it.frequencyHz }
-    val loLevel = values.minOf { it.voltageLevel }
-    val hiLevel = values.maxOf { it.voltageLevel }
-    val baseColor = MaterialTheme.colorScheme.outline
-    val color = MaterialTheme.colorScheme.primary
-    Text("电压请求档（横轴） · 频率（纵轴，MHz）", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.labelSmall)
-    Canvas(Modifier.fillMaxWidth().height(88.dp).padding(8.dp)) {
-        fun at(point: GpuLevelValue): Offset = Offset(
-            (point.voltageLevel - loLevel).toFloat() / (hiLevel - loLevel).coerceAtLeast(1) * size.width,
-            size.height - (point.frequencyHz - loHz).toFloat() / (hiHz - loHz).coerceAtLeast(1) * size.height,
+private fun CurveStepButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
         )
-        for ((a, b) in original.zipWithNext()) drawLine(baseColor, at(a), at(b), strokeWidth = 2.dp.toPx())
-        for ((a, b) in edited.zipWithNext()) drawLine(color, at(a), at(b), strokeWidth = 2.dp.toPx())
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text("${mhz(loHz)} MHz · 档 $loLevel", style = MaterialTheme.typography.labelSmall)
-        Text("${mhz(hiHz)} MHz · 档 $hiLevel", style = MaterialTheme.typography.labelSmall)
+}
+
+@Composable
+private fun CurveModePill(text: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable(onClick = onClick),
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun CurveLegendItem(color: Color, label: String, dashed: Boolean = false) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Canvas(Modifier.width(14.dp).height(6.dp)) {
+            drawLine(
+                color = color,
+                start = Offset(0f, size.height / 2f),
+                end = Offset(size.width, size.height / 2f),
+                strokeWidth = 2.2.dp.toPx(),
+                cap = StrokeCap.Round,
+                pathEffect = if (dashed) PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx())) else null,
+            )
+        }
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

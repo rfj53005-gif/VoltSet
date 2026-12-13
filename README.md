@@ -1,4 +1,4 @@
-# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.4`)
+# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.5`)
 
 面向 **Qualcomm Snapdragon 8 Elite Gen 5 (`SM8850` / 6.12 Android 16)** 的纯本地 Root 降压、硬件限位分析、功耗监测与稳定性验证工具，同时提供 **Android 客户端 (Jetpack Compose)** 与 **KernelSU WebUI 模块 (`voltset-sm8850-ksu`)**。
 
@@ -7,7 +7,7 @@
 
 ---
 
-## 核心功能 (`v0.6.4`)
+## 核心功能 (`v0.6.5`)
 
 ### 1. CPU OEM Set 1–7 切换与双核簇实时频压解析
 - 通过 `XBL/PDP -> PMK8850 SDAM2 (0x7151) -> pdp_cdb OEM Set 1–7` 实现免刷 `pdp` 分区的官方降压档位切换（切换需重启生效）。
@@ -34,7 +34,7 @@
 
 ### 4. Adreno GPU `vendor_boot` 编辑器与 GLES3 压测 (`GpuEditor`)
 - 解析并修改 `vendor_boot` 中的设备树 `qcom,gpu-pwrlevels-*` 频率、Corner Voltage Level 与 ACD 校准档位：
-  - **按机型/DTB 保存与恢复本机原厂基线 (`GpuBaselineStore`)**，与参考数据库共同对照。
+  - **按机型/DTB 保存与恢复本机原厂基线 (`GpuBaselineStore`)**，与参考数据库共同对照，并提供 **交互式 GPU 频压拟合曲线**（纵轴全频点 MHz、横轴 GFX 电压档/数值双视图切换、平滑拟合曲线 + 实测散点 + 降压阴影带与逐档点选对比）。
   - **单档与批量降压 (`shiftBinVoltage`)**：支持全频段或仅高频段整体升降 Corner 阶梯，并自动维持电压单调递减与 Corner 边界钳位。
   - **安全导出与一键备份原厂分区**：导出前检测 **AVB (`AVB0`) 签名脚注** 与目标分区 / 存储剩余空间，并展示导出镜像的 **SHA-256 校验值**。
   - **内置 GLES3 Vulkan/Shader 重载压测 (`GpuStress`)** 与热状态监测。
@@ -87,5 +87,5 @@ node --test ksu-module/test/core.test.mjs ksu-module/test/backend.test.mjs
 ### 3. 打包 KernelSU WebUI 模块
 ```bash
 ./scripts/build-ksu-module.sh
-# 输出产物：build/ksu/VoltSet-KSU-v0.6.4.zip（文件名随 version.properties 自动更新）
+# 输出产物：build/ksu/VoltSet-KSU-v0.6.5.zip（文件名随 version.properties 自动更新）
 ```

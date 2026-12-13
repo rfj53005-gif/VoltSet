@@ -21,11 +21,11 @@ android {
         minSdk = 30
         targetSdk = 36
         versionCode = providers.gradleProperty("releaseVersionCode")
-            .orElse(versionProps.getProperty("versionCode", "24"))
+            .orElse(versionProps.getProperty("versionCode", "25"))
             .get()
             .toInt()
         versionName = providers.gradleProperty("releaseVersionName")
-            .orElse(versionProps.getProperty("versionName", "0.6.4"))
+            .orElse(versionProps.getProperty("versionName", "0.6.5"))
             .get()
     }
 
