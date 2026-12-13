@@ -46,9 +46,15 @@ internal data class GpuVoltageSegment(
     val endHz: Long,
     val startRank: Int,
     val endRank: Int,
+    val startMv: Int = 0,
+    val endMv: Int = 0,
 ) {
     fun rankAt(hz: Long): Double =
         startRank + (endRank - startRank) * (hz - startHz).toDouble() / (endHz - startHz)
+
+    /** gfx.lvl 原始电压值（mV）在该频点的线性插值。 */
+    fun mvAt(hz: Long): Double =
+        startMv + (endMv - startMv).toDouble() * (hz - startHz).toDouble() / (endHz - startHz)
 }
 
 internal data class GpuVoltageEstimate(
@@ -57,6 +63,10 @@ internal data class GpuVoltageEstimate(
     val referenceSpanHz: Long,
     val referenceCurve: List<GpuVoltageSegment>,
     val currentCurve: List<GpuVoltageSegment>,
+    /** 覆盖域内的平均电压差（mV，正数=降压）。 */
+    val avgDeltaMv: Double = 0.0,
+    /** 全跨度折算的平均电压差（mV，正数=降压）。 */
+    val spanDeltaMv: Double = 0.0,
 ) {
     val coverage: Double get() = coveredHz.toDouble() / referenceSpanHz
 }
@@ -69,6 +79,11 @@ internal data class GpuVoltageScore(
     val exactScore: Double?
         get() = if (points.isEmpty()) null
         else 100.0 + points.values.sumOf { it.reduction }.toDouble() / stockFrequencyCount
+
+    /** 同频口径的平均电压差（mV，正数=降压）。 */
+    val exactAvgDeltaMv: Double?
+        get() = if (points.isEmpty()) null
+        else points.values.sumOf { (it.factoryLevel - it.effectiveLevel).toDouble() } / points.size
 
     val score: Double? get() = exactScore ?: estimate?.score
 
@@ -107,6 +122,7 @@ internal data class GpuVoltageScore(
             val currentCurve = segments(effective)
             var coveredHz = 0L
             var integral = 0.0
+            var integralMv = 0.0
             for (stock in referenceCurve) {
                 for (current in currentCurve) {
                     val start = maxOf(stock.startHz, current.startHz)
@@ -117,19 +133,40 @@ internal data class GpuVoltageScore(
                     val endDelta = stock.rankAt(end) - current.rankAt(end)
                     // The difference is linear on the overlap, so the trapezoid gives its exact integral.
                     integral += (startDelta + endDelta) * width / 2.0
+                    val startMvDelta = stock.mvAt(start) - current.mvAt(start)
+                    val endMvDelta = stock.mvAt(end) - current.mvAt(end)
+                    integralMv += (startMvDelta + endMvDelta) * width / 2.0
                     coveredHz += width
                 }
             }
             return if (coveredHz == 0L) null else GpuVoltageEstimate(
-                100.0 + integral / referenceSpanHz, coveredHz, referenceSpanHz, referenceCurve, currentCurve,
+                score = 100.0 + integral / referenceSpanHz,
+                coveredHz = coveredHz,
+                referenceSpanHz = referenceSpanHz,
+                referenceCurve = referenceCurve,
+                currentCurve = currentCurve,
+                avgDeltaMv = integralMv / coveredHz,
+                spanDeltaMv = integralMv / referenceSpanHz,
             )
         }
 
-        private fun segments(points: Map<Long, GpuVoltageCorner?>): List<GpuVoltageSegment> =
-            points.entries.sortedBy { it.key }.zipWithNext().mapNotNull { (start, end) ->
-                val from = start.value ?: return@mapNotNull null
-                val to = end.value ?: return@mapNotNull null
-                GpuVoltageSegment(start.key, end.key, from.index, to.index)
+        private fun segments(points: Map<Long, GpuVoltageCorner?>): List<GpuVoltageSegment> {
+            val sorted = points.entries.sortedBy { it.key }
+            val out = mutableListOf<GpuVoltageSegment>()
+            // 逐点连接：只有相邻两点都有值时成段，断点不会连带丢下一段
+            for (i in 0 until sorted.size - 1) {
+                val from = sorted[i].value ?: continue
+                val to = sorted[i + 1].value ?: continue
+                out += GpuVoltageSegment(
+                    startHz = sorted[i].key,
+                    endHz = sorted[i + 1].key,
+                    startRank = from.index,
+                    endRank = to.index,
+                    startMv = from.level,
+                    endMv = to.level,
+                )
             }
+            return out
+        }
     }
 }

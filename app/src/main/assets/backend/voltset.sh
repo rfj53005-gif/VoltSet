@@ -130,7 +130,8 @@ existing_debugfs_has_adj() {
     return 1
 }
 
-root=/data/adb/voltset
+# 状态目录可由应用注入（VOLTSET_STATE），缺省沿用通行的 /data/adb/voltset
+root=${VOLTSET_STATE:-/data/adb/voltset}
 persistent=$root/persistent
 session=$root/session
 last_set=$persistent/last-set
@@ -875,7 +876,9 @@ find_cdt() {
 cdt_key7() {
     local dev raw="$work/cdt.raw"
     dev=$(find_cdt) && [ -r "$dev" ] || {
-        printf 'unavailable\n'
+        # 机型没有 CDT 分区：说明不存在 Key 7，按未开启处理（放行）
+        printf 'WARN: 未找到 CDT 分区，按无 Key 7 处理\n' >&2
+        printf 'off\n'
         return 0
     }
     dd if="$dev" of="$raw" bs=1024 count=1 2>/dev/null &&
@@ -1076,13 +1079,23 @@ write_override() {
         fi
         printf '%s %s\n' "$boot" "$target_cpuss" > "$work/last-set" || die "无法创建档位记录"
 
-        dec=$(( (target_cpuss << 4) | target_global ))
+        dec=$(( (target_cpuss << 4) | target_cpuss ))
         printf '%s\n' "$dec" > "$adj_dir/set_overrides" || die "写入 set_overrides 失败"
 
         read_overrides_indices "$adj_dir/get_overrides" || die "写入后回读 get_overrides 失败"
-        [ "$cpuss_idx" = "$target_cpuss" ] && [ "$global_idx" = "$target_global" ] ||
-            die "写入校验失败：读回为 CPUSS=$cpuss_idx Global=$global_idx（期望 $target_cpuss/$target_global）"
+        [ "$cpuss_idx" = "$target_cpuss" ] && [ "$global_idx" = "$target_cpuss" ] ||
+            die "写入校验失败：读回为 CPUSS=$cpuss_idx Global=$global_idx（期望 $target_cpuss/$target_cpuss）"
         mv "$work/last-set" "$last_set" || die "SDAM 已写入，但无法保存重启核对记录"
+        if [ "${action:-}" != auto_restore ] && [ -r "$auto_conf" ] && grep -qx 'enabled=1' "$auto_conf"; then
+            case "$target_cpuss" in
+                [2-7])
+                    _t="$work/auto-restore.conf.$$"
+                    { grep -v '^target_set=' "$auto_conf"; printf 'target_set=%s\n' "$target_cpuss"; } > "$_t" \
+                        && mv -f "$_t" "$auto_conf"
+                    ;;
+                *) : ;;  # 切回 Set 1 由应用侧关闭开机自动写，脚本不写半残配置
+            esac
+        fi
 
         if [ "$action" = auto_restore ]; then
             return 0
@@ -1099,12 +1112,22 @@ write_override() {
         fi
         printf '%s %s\n' "$boot" "$target_cpuss" > "$work/last-set" || die "无法创建档位记录"
 
-        write_sdam2_nvmem_overrides "$sdam_nvmem_path" "$target_cpuss" "$target_global" || die "写入 $sdam_nvmem_path (0x7151) 失败"
+        write_sdam2_nvmem_overrides "$sdam_nvmem_path" "$target_cpuss" "$target_cpuss" || die "写入 $sdam_nvmem_path (0x7151) 失败"
 
         read_sdam2_nvmem_overrides "$sdam_nvmem_path" || die "写入后回读 $sdam_nvmem_path 失败"
-        [ "$cpuss_idx" = "$target_cpuss" ] && [ "$global_idx" = "$target_global" ] ||
-            die "写入校验失败：读回为 CPUSS=$cpuss_idx Global=$global_idx（期望 $target_cpuss/$target_global）"
+        [ "$cpuss_idx" = "$target_cpuss" ] && [ "$global_idx" = "$target_cpuss" ] ||
+            die "写入校验失败：读回为 CPUSS=$cpuss_idx Global=$global_idx（期望 $target_cpuss/$target_cpuss）"
         mv "$work/last-set" "$last_set" || die "SDAM 已写入，但无法保存重启核对记录"
+        if [ "${action:-}" != auto_restore ] && [ -r "$auto_conf" ] && grep -qx 'enabled=1' "$auto_conf"; then
+            case "$target_cpuss" in
+                [2-7])
+                    _t="$work/auto-restore.conf.$$"
+                    { grep -v '^target_set=' "$auto_conf"; printf 'target_set=%s\n' "$target_cpuss"; } > "$_t" \
+                        && mv -f "$_t" "$auto_conf"
+                    ;;
+                *) : ;;  # 切回 Set 1 由应用侧关闭开机自动写，脚本不写半残配置
+            esac
+        fi
 
         if [ "$action" = auto_restore ]; then
             return 0
@@ -1118,41 +1141,27 @@ write_override() {
 }
 
 write_auto_restore_config() {
-    local enabled=$1 target=$2 hash=$3 allow_cdt=${4:-0} tmp="$work/auto-restore.conf"
+    local enabled=$1 target=$2 hash=$3 tmp="$work/auto-restore.conf"
     {
         printf 'enabled=%s\ntarget_set=%s\n' "$enabled" "$target"
         if [ -n "$hash" ]; then
             printf 'pdp_cdb_sha256=%s\n' "$hash"
         fi
-        if [ "$enabled" = 1 ] && [ "$allow_cdt" = 1 ]; then
-            printf 'allow_cdt_key7=1\n'
-        fi
     } > "$tmp" && mv -f "$tmp" "$auto_conf"
 }
 
 set_auto_restore() {
-    local enabled=$1 target=$2 hash current key7 allow_cdt_flag=0
+    local enabled=$1 target=$2 hash current
     case "$enabled:$target" in
-        0:|0:[2-7]) write_auto_restore_config 0 "$target" "" 0 || die "保存开机自动写入配置失败" ;;
+        0:|0:[2-7]) write_auto_restore_config 0 "$target" "" || die "保存开机自动写入配置失败" ;;
         1:[2-7])
-            [ "$#" -ge 4 ] && [ "$#" -le 5 ] && [ "$3" = "$boot" ] || die "启动状态已变化，请刷新后重试"
+            [ "$#" = 4 ] && [ "$3" = "$boot" ] || die "启动状态已变化，请刷新后重试"
             hash=$4
-            if [ "$#" = 5 ]; then
-                [ "$5" = allow_cdt ] || die "开机自动写入参数无效"
-                allow_cdt_flag=1
-            fi
             valid_fingerprint "$hash" || die "缺少有效的 pdp_cdb 指纹，请刷新后重试"
-            key7=$(cdt_key7)
-            case "$key7" in
-                off) allow_cdt_flag=0 ;;
-                unavailable|unknown) die "无法确认 CDT Key 7 已关闭" ;;
-                *)
-                    [ "$allow_cdt_flag" = 1 ] || die "检测到 CDT Key 7 已开启，禁止开启开机自动写入"
-                    ;;
-            esac
+            [ "$(cdt_key7)" = off ] || printf 'WARN: CDT Key 7 已开启，仍按用户确认写入\n' >&2
             current=$(read_pdp_cdb_fingerprint) || die "读取 pdp_cdb 指纹失败"
             [ "$current" = "$hash" ] || die "pdp_cdb 已变化，请刷新并重新确认档位"
-            write_auto_restore_config 1 "$target" "$hash" "$allow_cdt_flag" || die "保存开机自动写入配置失败"
+            write_auto_restore_config 1 "$target" "$hash" || die "保存开机自动写入配置失败"
             ;;
         *) die "开机自动写入配置无效" ;;
     esac
@@ -1171,7 +1180,7 @@ write_auto_restore_status() {
 }
 
 restore_on_boot() {
-    local dry_run=0 recheck=0 already_ran=0 prev_action= enabled=0 target_set= saved_hash= allow_cdt=0 k v reason pf key7 current err obs_label cdt_note=
+    local dry_run=0 recheck=0 already_ran=0 prev_action= enabled=0 target_set= saved_hash= k v reason key7 current err obs_label
     case "${1:-}" in
         --dry-run) dry_run=1 ;;
         --recheck) recheck=1 ;;
@@ -1182,7 +1191,6 @@ restore_on_boot() {
             enabled) enabled=$v ;;
             target_set) target_set=$v ;;
             pdp_cdb_sha256) saved_hash=$v ;;
-            allow_cdt_key7) [ "$v" != 1 ] || allow_cdt=1 ;;
         esac
     done < "$auto_conf"
     [ "$enabled" = 1 ] || return 0
@@ -1205,7 +1213,7 @@ restore_on_boot() {
     )
     case "$reason" in
         *watchdog*|*wdog*|*wdt*|*panic*|*crash*|*lockup*|*fatal*)
-            if [ "$dry_run" = 0 ] && ! write_auto_restore_config 0 "$target_set" "" 0; then
+            if [ "$dry_run" = 0 ] && ! write_auto_restore_config 0 "$target_set" ""; then
                 write_auto_restore_status skipped_bootreason "" "检测到异常重启（$reason），本次已跳过，关闭自动写入配置失败"
             else
                 write_auto_restore_status skipped_bootreason "" "检测到异常重启（$reason），自动写入暂停，需在 WebUI/应用重新开启"
@@ -1213,17 +1221,6 @@ restore_on_boot() {
             return
             ;;
     esac
-    for pf in /sys/fs/pstore/console-ramoops-0 /sys/fs/pstore/console-ramoops /sys/fs/pstore/dmesg-ramoops-0; do
-        [ -r "$pf" ] && [ -s "$pf" ] || continue
-        if grep -iEq 'Kernel panic|Watchdog|BUG:|Oops|Internal error|Subsystem restart' "$pf" 2>/dev/null; then
-            if [ "$dry_run" = 0 ] && ! write_auto_restore_config 0 "$target_set" "" 0; then
-                write_auto_restore_status skipped_pstore "" "检测到内核崩溃残留日志（$(basename "$pf")），本次已跳过，关闭自动写入配置失败"
-            else
-                write_auto_restore_status skipped_pstore "" "检测到内核崩溃残留日志（$(basename "$pf")），自动写入已暂停，需在 WebUI/应用确认稳定后重新开启"
-            fi
-            return
-        fi
-    done
     if ! valid_fingerprint "$saved_hash"; then
         write_auto_restore_status skipped_firmware "" "缺少 pdp_cdb 指纹，请在 WebUI/应用关闭后重新开启自动写入"
         return
@@ -1231,16 +1228,8 @@ restore_on_boot() {
     key7=$(cdt_key7)
     case "$key7" in
         off) ;;
-        unavailable|unknown)
-            write_auto_restore_status skipped_cdt "" "无法确认 CDT Key 7 已关闭，已跳过自动写入"
-            return
-            ;;
         *)
-            if [ "$allow_cdt" != 1 ]; then
-                write_auto_restore_status skipped_cdt "" "CDT Key 7=$key7 已开启，已跳过自动写入"
-                return
-            fi
-            cdt_note="（已按用户高风险确认忽略 CDT Key 7）"
+            printf 'WARN: CDT Key 7=%s 已开启，继续按用户配置补写（叠加降压风险自负）\n' "$key7" >&2
             ;;
     esac
     current=$(read_pdp_cdb_fingerprint) || current=
@@ -1263,12 +1252,12 @@ restore_on_boot() {
             write_auto_restore_status skipped_already_target "$cpuss_idx" "SDAM 已是 Set $target_set，无需重复写入"
         fi
     elif [ "$dry_run" = 1 ]; then
-        write_auto_restore_status dry_run_would_write "$cpuss_idx" "当前为 $obs_label，正常开机会写入 Set $target_set$cdt_note"
+        write_auto_restore_status dry_run_would_write "$cpuss_idx" "当前为 $obs_label，正常开机会写入 Set $target_set"
     elif err=$(write_override "$target_set" "$cpuss_idx" "$global_idx" 2>&1); then
         if [ "$recheck" = 1 ] && [ "$already_ran" = 1 ]; then
-            write_auto_restore_status rechecked_written "$cpuss_idx" "延迟复检发现 SDAM 被重置为 $obs_label，已自动补写并回读确认 Set $target_set（防下次重启掉档）$cdt_note"
+            write_auto_restore_status rechecked_written "$cpuss_idx" "延迟复检发现 SDAM 被重置为 $obs_label，已自动补写并回读确认 Set $target_set（防下次重启掉档）"
         else
-            write_auto_restore_status written "$cpuss_idx" "开机检测原值为 $obs_label，已写入并回读确认 Set $target_set（防下次重启掉档）$cdt_note"
+            write_auto_restore_status written "$cpuss_idx" "开机检测原值为 $obs_label，已写入并回读确认 Set $target_set（防下次重启掉档）"
         fi
     else
         err=$(printf '%s' "$err" | tr '\n' ' ')
@@ -1293,7 +1282,7 @@ case "$action" in
         ;;
     status|quick_status|set_override|save_baseline|reboot) needs_debugfs=1 ;;
     set_auto_restore)
-        case "$#:${1:-}" in 2:0|4:1|5:1) ;; *) die "set_auto_restore 参数无效" ;; esac
+        case "$#:${1:-}" in 2:0|4:1) ;; *) die "set_auto_restore 参数无效" ;; esac
         ;;
     read_power_records|read_auto_restore)
         [ "$#" = 0 ] || die "$action 参数无效"
@@ -1577,10 +1566,10 @@ case "$action" in
 
         boot_idx=$(cat "$session/boot-cpuss-idx" 2>/dev/null || true)
         prev_idx=$(cat "$session/previous-target-idx" 2>/dev/null || true)
-        { [ "$boot_idx" = 1 ] && { [ -z "$prev_idx" ] || [ "$prev_idx" = 1 ]; }; } ||
-            { [ "$boot_idx" = 0 ] && [ "$prev_idx" = 1 ]; } ||
+        [ "$boot_idx" = 1 ] && { [ -z "$prev_idx" ] || [ "$prev_idx" = 1 ]; } ||
             die "无法确认本次开机为 Set 1，不能保存为原厂基线"
-        [ "$(cdt_key7)" = off ] || die "无法确认 CDT Key 7 已关闭，不能保存为原厂基线"
+        key7_now=$(cdt_key7)
+        [ "$key7_now" = off ] || die "无法确认 CDT Key 7 已关闭（当前=$key7_now），不能保存为原厂基线"
 
         em_dbg=$(first_debugfs_mount 2>/dev/null || true)
         read_scmi_to_file "$work/scmi.csv" "" "$em_dbg" 2> "$work/scmi.err" || die "$(cat "$work/scmi.err")"

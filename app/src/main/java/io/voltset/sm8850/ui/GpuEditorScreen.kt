@@ -54,6 +54,7 @@ import io.voltset.sm8850.GpuExportResult
 import io.voltset.sm8850.GpuVoltageReference
 import io.voltset.sm8850.core.GpuAuxTable
 import io.voltset.sm8850.core.GpuDraft
+import io.voltset.sm8850.core.GpuLevelKey
 import io.voltset.sm8850.core.GpuLevelValue
 import io.voltset.sm8850.core.GpuRow
 import io.voltset.sm8850.core.GpuTableId
@@ -95,13 +96,45 @@ internal fun GpuEditorScreen(
     }
     val image = snapshot.image
     val bin = image.bins.firstOrNull { it.index == state.selectedBin } ?: image.bins.first()
-    val reference = if (state.useLocalBaseline && state.localBaseline != null) {
-        state.localBaseline
-    } else {
-        snapshot.voltageReference ?: state.localBaseline
-    }
-    val stockLevels = reference?.levelsFor(bin.speedBin)
     val voltageCorners = snapshot.voltageCorners
+    // 基准取「系统实际在用的活动表」的原始档位（不再固定表 0），换机型也对得上
+    val activeBinIndex = snapshot.activeBin ?: image.bins.first().index
+    val bin0 = image.bins.firstOrNull { it.index == activeBinIndex } ?: image.bins.first()
+    val table0Reference = remember(bin0, bin, voltageCorners) {
+        if (bin0 == null || voltageCorners == null) {
+            null
+        } else runCatching {
+            // 活动表原厂档位优先；活动表缺的频点用当前表的原始（未改动）档位补齐，避免出现“基准表无同频点”
+            val base = bin0.levels.associate { it.original.frequencyHz to it.original.voltageLevel }
+            val currentOriginal = bin.levels.associate { it.original.frequencyHz to it.original.voltageLevel }
+            val levels = buildMap {
+                putAll(base)
+                currentOriginal.forEach { (hz, lv) -> if (hz !in base) put(hz, lv) }
+            }
+            val voltages = buildMap<Long?, Map<Long, Long>> {
+                put(bin0.speedBin, levels)
+                // 其它 speedBin（含 null）回退到同一张补齐后的表，避免 levelsFor 找不到键时抛异常
+                if (bin0.speedBin != null) put(null, levels)
+            }
+            GpuVoltageReference(
+                model = deviceMarketName(),
+                build = snapshot.source.build,
+                voltages = voltages,
+                corners = voltageCorners,
+            )
+        }.getOrNull()
+    }
+    // 基准：本机第一次识别时自动保存的存档（首次读到的活动表数据）-> 当前活动表 -> 内置机型表
+    val firstSeenReference = state.localBaseline?.takeIf { archive ->
+        runCatching { archive.levelsFor(bin.speedBin) }.getOrNull() != null
+    }
+    val rawReference = firstSeenReference ?: table0Reference ?: snapshot.voltageReference
+    // 存档里的 corners 是保存时的快照，档位序号可能与当前表不同；统一换成当前表的档位映射，否则全部点对不上、分数为空
+    val reference = rawReference?.let { ref ->
+        if (voltageCorners != null && ref.corners != voltageCorners) ref.copy(corners = voltageCorners) else ref
+    }
+    val stockLevels = runCatching { reference?.levelsFor(bin.speedBin) }.getOrNull()
+    // 本机存档（你改过的那份）相对表 0 的分数：降压会 >100，升压会 <100
     val sourceRows = image.rows(GpuDraft(), bin.index)
     val rows = image.rows(state.draft, bin.index)
     val sourceScore = remember(sourceRows, reference, stockLevels, voltageCorners) {
@@ -138,7 +171,7 @@ internal fun GpuEditorScreen(
 
     Column(modifier) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text("${source.device} · 槽 $slot · DTB ${source.dtbIndex} · ${source.build}", style = MaterialTheme.typography.bodySmall)
+            Text("${deviceMarketName()} · 槽 $slot · DTB ${source.dtbIndex} · ${source.build}", style = MaterialTheme.typography.bodySmall)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (option in Panel.entries) {
                     FilterChip(selected = option == panel, onClick = { panelName = option.name }, label = { Text(option.title) })
@@ -190,9 +223,15 @@ internal fun GpuEditorScreen(
                         }
                     }
                     item {
-                        val sharedFrequencies = reference?.voltages?.containsKey(bin.speedBin) == false
+                        // 表 0 已提供 null 回退键，只有连回退都没有时才算“通用基准”
+                        val sharedFrequencies = reference != null &&
+                            reference.voltages[bin.speedBin] == null &&
+                            reference.voltages[null] == null
                         VoltageScoreCard(
                             reference = reference,
+                            referenceLabel = reference?.model
+                                ?.replace(snapshot.source.device, deviceMarketName())
+                                ?.replace(Regex("""\s*[（(]\s*本机原厂\s*[)）]"""), ""),
                             source = sourceScore,
                             draft = draftScore,
                             sharedFrequencies = sharedFrequencies,
@@ -208,7 +247,11 @@ internal fun GpuEditorScreen(
                         val draftEstimate = draftScore?.estimate
                         val estimate = draftEstimate ?: sourceScore?.estimate
                         if (estimate != null) {
-                            VoltageCurveComparison(estimate, if (draftEstimate != null) "草稿" else "当前镜像")
+                            VoltageCurveComparison(
+                                estimate = estimate,
+                                currentLabel = if (draftEstimate != null) "改动后" else "当前镜像",
+                                showReference = draftEstimate != null,
+                            )
                         } else {
                             Curve(sourceRows, rows)
                         }
@@ -249,31 +292,42 @@ internal fun GpuEditorScreen(
                             Row(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(if (hz == 0L) "休眠" else mhz(hz), fontWeight = FontWeight.SemiBold)
+                                    // 用“电压档位”替代节点代号，并在旁边给出总线的最小/最大值
                                     val details = listOfNotNull(
-                                        "P$index",
-                                        row.value.bus?.let { "DDR ${it.minimum}/${it.target}/${it.maximum}" },
+                                        "电压档位 ${row.value.voltageLevel}",
+                                        row.value.bus?.let { "总线 ${it.minimum}~${it.maximum}（目标 ${it.target}）" },
                                         row.value.acdLevel?.let { "ACD ${acdLabel(it)}" },
+                                        "P$index",
                                     )
                                     Text(details.joinToString(" · "), style = MaterialTheme.typography.labelSmall)
-                                    if (point != null) {
+                                    if (point != null && (changed || point.reduction != 0)) {
                                         val difference = when {
                                             point.reduction > 0 -> "低 ${point.reduction} 档"
                                             point.reduction < 0 -> "高 ${-point.reduction} 档"
                                             else -> "同档"
                                         }
-                                        Text("基准 GFX ${point.factoryLevel} · $difference", style = MaterialTheme.typography.labelSmall)
-                                    } else if (hz > 0 && stockLevels != null) {
-                                        if (hz !in stockLevels) {
-                                            Text("基准表无同频点", style = MaterialTheme.typography.labelSmall)
-                                        } else if (voltageCorners != null) {
-                                            Text("有效 GFX 档位暂无匹配基准", style = MaterialTheme.typography.labelSmall)
+                                        // 原厂（未改动且与基准同档）不显示 mV，只有改过或相对基准有差时才显示
+                                        val mvPart = if (changed || point.reduction != 0) {
+                                            val mvDelta = (point.factoryLevel - point.effectiveLevel).toDouble()
+                                            " · ${formatDeltaMv(mvDelta)}"
+                                        } else {
+                                            ""
                                         }
+                                        Text(
+                                            "基准 ${point.factoryLevel} · $difference$mvPart",
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
                                     }
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
-                                    Text(row.value.voltageLevel.toString(), style = MaterialTheme.typography.titleMedium)
-                                    if (hz > 0 && effective != null) {
-                                        Text("GFX $effective", style = MaterialTheme.typography.labelSmall)
+                                    // 上：改动前的电压；下：仅改动后显示改动后的电压
+                                    Text(original.voltageLevel.toString(), style = MaterialTheme.typography.titleMedium)
+                                    if (hz > 0) {
+                                        if (changed) {
+                                            Text(row.value.voltageLevel.toString(), style = MaterialTheme.typography.labelSmall)
+                                        } else if (effective != null) {
+                                            Text("当前档位 $effective", style = MaterialTheme.typography.labelSmall)
+                                        }
                                     }
                                 }
                             }
@@ -412,6 +466,7 @@ internal fun GpuEditorScreen(
 @Composable
 private fun VoltageScoreCard(
     reference: GpuVoltageReference?,
+    referenceLabel: String?,
     source: GpuVoltageScore?,
     draft: GpuVoltageScore?,
     sharedFrequencies: Boolean,
@@ -441,23 +496,9 @@ private fun VoltageScoreCard(
                     }
                 }
             }
-            if (hasGenericReference && hasLocalBaseline) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = !useLocalBaseline,
-                        onClick = { onSelectBaseline(false) },
-                        label = { Text("SM8850 通用基准") },
-                    )
-                    FilterChip(
-                        selected = useLocalBaseline,
-                        onClick = { onSelectBaseline(true) },
-                        label = { Text("本机原厂基准") },
-                    )
-                }
-            }
             if (source == null || reference == null) {
                 Text(
-                    if (reference == null) "当前芯片平台暂无评分基准（可点击右上角保存本机镜像为基准）" else "未读到 GFX 电压档位表",
+                    if (reference == null) "当前芯片平台暂无评分基准（可点击右上角保存本机镜像为基准）" else "未读到电压档位表",
                     style = MaterialTheme.typography.bodySmall,
                 )
             } else {
@@ -465,12 +506,17 @@ private fun VoltageScoreCard(
                     VoltageScoreSection("当前镜像", source)
                     draft?.let { VoltageScoreSection("草稿", it) }
                 }
-                val label = if (useLocalBaseline) "本机" else if (sharedFrequencies) "通用基准" else "基准"
-                Text("$label ${reference.model} · ${reference.build}", style = MaterialTheme.typography.bodySmall)
+                val label = if (sharedFrequencies) "通用基准" else ""
+                Text(
+                    listOf(label, referenceLabel ?: reference.model, reference.build)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 val estimated = source.estimate != null || draft?.estimate != null
                 Text(
-                    if (estimated) "基准 100 分 · 曲线按重叠频段的 GFX 档差积分"
-                    else "基准 100 分 · 同频 GFX 档差按全部基准频点平均",
+                    if (estimated) "原厂基准 = 100 分 · 曲线按重叠频段的档差积分（降压 >100）"
+                    else "原厂基准 = 100 分 · 同频档差按全部基准频点平均（降压 >100）",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -497,7 +543,29 @@ private fun VoltageScoreSection(title: String, report: GpuVoltageScore) {
             Modifier.weight(1f),
         )
     }
+    val exactMv = report.exactAvgDeltaMv
+    val curveMv = estimate?.avgDeltaMv
+    val mvLine = buildString {
+        if (exactMv != null) {
+            append("同频平均 ")
+            append(formatDeltaMv(exactMv))
+        }
+        if (curveMv != null) {
+            if (isNotEmpty()) append("    ")
+            append("曲线平均 ")
+            append(formatDeltaMv(curveMv))
+        }
+    }
+    val hasMvChange = (exactMv ?: 0.0).let { kotlin.math.abs(it) > 0.05 } ||
+        (curveMv ?: 0.0).let { kotlin.math.abs(it) > 0.05 }
+    if (mvLine.isNotEmpty() && hasMvChange) {
+        Text(mvLine, style = MaterialTheme.typography.labelSmall)
+    }
 }
+
+/** 正数代表降压，显示成带符号的 mV（例如 -16.3 mV）。 */
+private fun formatDeltaMv(deltaMv: Double): String =
+    String.format(Locale.ROOT, "%+.1f mV", -deltaMv)
 
 @Composable
 private fun VoltageScoreValue(title: String, score: Double?, coverage: String, modifier: Modifier) {
@@ -513,39 +581,41 @@ private fun VoltageScoreValue(title: String, score: Double?, coverage: String, m
 }
 
 @Composable
-private fun VoltageCurveComparison(estimate: GpuVoltageEstimate, currentLabel: String) {
+private fun VoltageCurveComparison(estimate: GpuVoltageEstimate, currentLabel: String, showReference: Boolean) {
     val segments = estimate.referenceCurve + estimate.currentCurve
     if (segments.isEmpty()) return
     val minHz = segments.minOf { it.startHz }
     val maxHz = segments.maxOf { it.endHz }
-    val minRank = segments.minOf { minOf(it.startRank, it.endRank) }
-    val maxRank = segments.maxOf { maxOf(it.startRank, it.endRank) }
+    val minMv = segments.minOf { minOf(it.startMv, it.endMv) }
+    val maxMv = segments.maxOf { maxOf(it.startMv, it.endMv) }
     val referenceColor = MaterialTheme.colorScheme.onSurfaceVariant
     val currentColor = MaterialTheme.colorScheme.primary
     Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("原厂基准", color = referenceColor, style = MaterialTheme.typography.labelSmall)
+        if (showReference) {
+            Text("原厂基准", color = referenceColor, style = MaterialTheme.typography.labelSmall)
+        }
         Text(currentLabel, color = currentColor, style = MaterialTheme.typography.labelSmall)
     }
-    Text("横轴为有效 GFX 档位顺序 · 纵轴为频率（MHz）", style = MaterialTheme.typography.labelSmall)
+    Text("横轴为电压（mV）· 纵轴为频率（MHz）", style = MaterialTheme.typography.labelSmall)
     Canvas(Modifier.fillMaxWidth().height(88.dp).padding(8.dp)) {
-        fun point(hz: Long, rank: Int) = Offset(
-            (rank - minRank).toFloat() / (maxRank - minRank).coerceAtLeast(1) * size.width,
+        fun point(mv: Int, hz: Long) = Offset(
+            (mv - minMv).toFloat() / (maxMv - minMv).coerceAtLeast(1) * size.width,
             size.height - (hz - minHz).toFloat() / (maxHz - minHz).coerceAtLeast(1) * size.height,
         )
         for (segment in estimate.currentCurve) {
-            drawLine(currentColor, point(segment.startHz, segment.startRank), point(segment.endHz, segment.endRank), 2.dp.toPx())
+            drawLine(currentColor, point(segment.startMv, segment.startHz), point(segment.endMv, segment.endHz), 2.dp.toPx())
         }
         val dashed = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 3.dp.toPx()))
-        for (segment in estimate.referenceCurve) {
+        for (segment in (if (showReference) estimate.referenceCurve else emptyList())) {
             drawLine(
-                referenceColor, point(segment.startHz, segment.startRank), point(segment.endHz, segment.endRank),
+                referenceColor, point(segment.startMv, segment.startHz), point(segment.endMv, segment.endHz),
                 strokeWidth = 2.dp.toPx(), pathEffect = dashed,
             )
         }
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text("${mhz(minHz)} MHz · GFX #$minRank", style = MaterialTheme.typography.labelSmall)
-        Text("${mhz(maxHz)} MHz · GFX #$maxRank", style = MaterialTheme.typography.labelSmall)
+        Text("$minMv mV · ${mhz(minHz)} MHz", style = MaterialTheme.typography.labelSmall)
+        Text("$maxMv mV · ${mhz(maxHz)} MHz", style = MaterialTheme.typography.labelSmall)
     }
 }
 
@@ -590,7 +660,7 @@ private fun BatchShiftDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "按本机有效 GFX 电压阶梯统一步进微调，并自动钳位边界与保持单调递增。",
+                    text = "按本机电压阶梯统一步进微调，并自动钳位边界与保持单调递增。",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -869,3 +939,17 @@ private fun acdLabel(value: Long?): String = when (value) {
     else -> "0x" + value.toString(16).padStart(8, '0')
 }
 
+
+/** 显示机型市场名（ro.product.marketname），而不是 nezha 之类的设备代号。 */
+private fun deviceMarketName(): String = runCatching {
+    val systemProperties = Class.forName("android.os.SystemProperties")
+    val get = systemProperties.getMethod("get", String::class.java)
+    listOf(
+        "ro.product.marketname",
+        "ro.product.vendor.marketname",
+        "ro.product.odm.marketname",
+        "ro.product.system.marketname",
+    ).firstNotNullOfOrNull { key ->
+        (get.invoke(null, key) as? String)?.takeIf { it.isNotBlank() }
+    }
+}.getOrNull() ?: android.os.Build.MODEL ?: "当前机型"

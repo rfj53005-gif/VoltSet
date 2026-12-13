@@ -520,8 +520,13 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                 }
                 Triple(result, updatedAutoRestore, syncNote)
             }.onSuccess { (result, updatedAutoRestore, syncNote) ->
+                // 刚写入并回读确认：本次开机档、上次目标、本次 stage 一起收敛，避免界面残留“待确认/待重启”
                 val updated = snap.copy(
-                    bootSet = snap.bootSet.copy(stagedThisBootIndex = result.sdamCpussIndex),
+                    bootSet = snap.bootSet.copy(
+                        firstSdamIndex = result.sdamCpussIndex,
+                        previousTargetIndex = result.sdamCpussIndex,
+                        stagedThisBootIndex = result.sdamCpussIndex,
+                    ),
                     sdamCpussIndex = result.sdamCpussIndex,
                     sdamGlobalIndex = result.sdamGlobalIndex,
                     reg7151Hex = result.reg7151Hex,
@@ -539,6 +544,8 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                         snackbarMessage = baseMsg + syncNote,
                     )
                 }
+                // 写入成功后立刻回读一次，界面不用再手动刷新，也不会停在“写后读数不符”的红条。
+                refresh()
             }.onFailure { err ->
                 _state.update {
                     it.copy(

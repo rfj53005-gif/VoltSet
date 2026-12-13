@@ -76,7 +76,7 @@ internal fun SetsScreen(
     onResetDefault: () -> Unit,
     onReboot: () -> Unit,
     onToggleExpanded: (Int) -> Unit,
-    onUpdateAutoRestore: (Boolean, Int?, Boolean) -> Unit,
+    onUpdateAutoRestore: (Boolean, Int?) -> Unit,
     onOpenCompatTab: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -342,8 +342,9 @@ private fun StatusHeroCard(
                     value = bootIndex?.let { "Set $it" } ?: "待确认",
                     detail = when {
                         boot.firmwareIndex != null -> "固件锁定"
+                        boot.scmiConflictsWithRestored -> "已补写 · SCMI 不一致"
+                        boot.autoRestoredThisBoot -> "开机已自动补写"
                         boot.inferredFromScmi -> "SCMI 实测确认"
-                        boot.stockResetToZeroAfterSet1 && bootIndex == 1 -> "还原 Set 1 后默认档"
                         bootIndex != null -> "首次 SDAM 读回推定"
                         boot.firstSdamIndex == 0 && boot.previousTargetIndex == null -> "SDAM 初始索引 0"
                         else -> "需核对开机档"
@@ -410,7 +411,17 @@ private fun StatusHeroCard(
                     )
                 }
             } else if (previous != null && firstRead != null) {
-                if (boot.rebootReadbackMismatch) {
+                if (boot.autoRestoredThisBoot) {
+                    Text(
+                        text = if (boot.scmiConflictsWithRestored) {
+                            "上次写入 Set $previous，本次开机已由应用补写回 Set $previous；但 SCMI 实测为 Set ${boot.scmiInferredIndex}，请核对固件是否真正应用。"
+                        } else {
+                            "上次写入 Set $previous，本次开机已由应用自动补写回 Set $previous，SDAM 与 SCMI 实测一致。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (boot.scmiConflictsWithRestored) semantic.onWarnContainer else semantic.onGoodContainer,
+                    )
+                } else if (boot.rebootReadbackMismatch) {
                     val observed = if (firstRead == 0) "索引 0" else "Set $firstRead"
                     if (boot.inferredFromScmi && bootIndex != null && bootIndex in 2..7 && liveIndex == bootIndex) {
                         Text(
@@ -439,11 +450,7 @@ private fun StatusHeroCard(
                     }
                 } else {
                     Text(
-                        text = if (boot.stockResetToZeroAfterSet1) {
-                            "重启后 SDAM 归零（索引 0，默认 Set 1），与上次还原 Set 1 一致"
-                        } else {
-                            "重启后 SDAM 读回与上次写入一致 · Set $firstRead"
-                        },
+                        text = "重启后 SDAM 读回与上次写入一致 · Set $firstRead",
                         style = MaterialTheme.typography.bodySmall,
                         color = semantic.onGoodContainer,
                     )
@@ -484,26 +491,11 @@ private fun StatusHeroCard(
                     }
                 }
             } else if (snapshot.baselineSource == BaselineSource.NONE && snapshot.scmiError == null) {
-                if (boot.firstSdamIndex == 0 && boot.previousTargetIndex == null && !snapshot.overrideLockedByFirmware) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = "检测到出厂默认索引 0：点击下方「还原默认 Set 1」并重启一次，即可自动采集原厂基线，后续每次开机都将支持 SCMI 实测核对。",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(12.dp),
-                        )
-                    }
-                } else {
-                    Text(
-                        text = "切回 Set 1 重启后自动采集原厂基线，首页即可按本机体质显示各档预计/实测降幅。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    text = "切回 Set 1 重启后自动采集原厂基线，首页即可按本机体质显示各档预计/实测降幅。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             if (pendingIndex != null) {
@@ -720,7 +712,7 @@ private fun AutoRestoreCard(
     snapshot: DeviceSnapshot,
     autoRestore: AutoRestoreSnapshot,
     controlsEnabled: Boolean,
-    onUpdateAutoRestore: (Boolean, Int?, Boolean) -> Unit,
+    onUpdateAutoRestore: (Boolean, Int?) -> Unit,
 ) {
     val semantic = LocalVoltSetColors.current
     val sets = snapshot.pdpCdb?.sets.orEmpty().filter { it.setId in 2..7 }
@@ -733,50 +725,22 @@ private fun AutoRestoreCard(
     var selectedTarget by remember(defaultTarget, sets) { mutableIntStateOf(defaultTarget) }
     val displayedTarget = if (cfg.enabled) (cfg.targetSet ?: selectedTarget) else selectedTarget
     var menuExpanded by remember { mutableStateOf(false) }
-    var showCdtRiskDialog by remember { mutableStateOf(false) }
 
-    val cdtState = snapshot.cdtStatus.state
-    val cdtKey7Risk = snapshot.cdtStatus.key7Enabled
-    val hardBlockReason = when {
+    val blockReason = when {
         !snapshot.canWriteOverrides -> "缺少 SDAM 写入权限或接口"
         snapshot.overrideLockedByFirmware -> "pdp_cdb 固件已强制锁档"
-        cdtState != CdtState.EMPTY && cdtState != CdtState.STOCK && cdtState != CdtState.SLT_ENABLED ->
-            "无法确认 CDT 分区状态"
+        snapshot.cdtStatus.state != CdtState.EMPTY && snapshot.cdtStatus.state != CdtState.STOCK &&
+            !snapshot.cdtStatus.key7Enabled ->
+            "无法确认 CDT Key 7 已关闭"
         snapshot.pdpCdbSha256 == null -> "缺少 pdp_cdb 指纹"
         snapshot.compatibility.level == CompatibilityLevel.UNSUPPORTED -> "当前设备兼容性检测未通过"
         sets.isEmpty() -> "未检测到 Set 2..7 档位"
         else -> null
     }
     val needsReview = cfg.enabled &&
-        (cfg.pdpCdbSha256 == null || cfg.pdpCdbSha256 != snapshot.pdpCdbSha256)
-
-    if (showCdtRiskDialog) {
-        AlertDialog(
-            onDismissRequest = { showCdtRiskDialog = false },
-            title = { Text("高风险确认：CDT Key 7 已开启", fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    text = "当前设备已启用 CDT Key 7（SLT+ACD），它会与 OEM Set ${displayedTarget} 降压相互叠加（同一频点双重降压），极易导致死机或无法开机。\n\n即使强行开启开机自动补写，原厂基线采集与 SCMI 档位反推仍会保持禁用，以免降压数据被 CDT 污染。若发生无法开机，需通过 Recovery / TWRP 删除 /data/adb/voltset/persistent/auto-restore.conf 或强行重启排查。",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showCdtRiskDialog = false
-                        onUpdateAutoRestore(true, displayedTarget, true)
-                    },
-                ) {
-                    Text("已知晓风险，强制开启")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCdtRiskDialog = false }) {
-                    Text("取消")
-                }
-            },
-        )
-    }
+        cfg.pdpCdbSha256 != null &&
+        snapshot.pdpCdbSha256 != null &&
+        cfg.pdpCdbSha256 != snapshot.pdpCdbSha256
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -795,16 +759,12 @@ private fun AutoRestoreCard(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = if (autoRestore.moduleInstalled) "每次开机自动补写 Set（KSU/Magisk 模块）" else "每次开机/关机自动补写 Set",
+                        text = "每次开机/关机自动补写 Set",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = if (autoRestore.moduleInstalled) {
-                            "针对红米/小米等机型重启后重置 SDAM2 导致的掉档（开机 + 延迟复检）"
-                        } else {
-                            "针对重启后重置 SDAM2 导致的掉档（应用内广播触发，建议开启自启动或刷入 KSU/Magisk 模块）"
-                        },
+                        text = "针对重启后重置 SDAM2 导致的掉档（应用内广播触发）",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -813,11 +773,6 @@ private fun AutoRestoreCard(
                 val (chipLabel, chipBg, chipFg) = when {
                     cfg.enabled && needsReview -> Triple(
                         "待确认 · Set ${cfg.targetSet ?: selectedTarget}",
-                        semantic.warnContainer,
-                        semantic.onWarnContainer,
-                    )
-                    cfg.enabled && cfg.allowCdtKey7 -> Triple(
-                        "已开启(含CDT风险) · Set ${cfg.targetSet ?: selectedTarget}",
                         semantic.warnContainer,
                         semantic.onWarnContainer,
                     )
@@ -835,7 +790,7 @@ private fun AutoRestoreCard(
                 StatusMiniChip(chipLabel, chipBg, chipFg)
             }
 
-            if (hardBlockReason != null) {
+            if (blockReason != null) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = semantic.warnContainer,
@@ -843,24 +798,7 @@ private fun AutoRestoreCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = hardBlockReason,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(10.dp),
-                    )
-                }
-            } else if (cdtKey7Risk) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = semantic.dangerContainer,
-                    contentColor = semantic.onDangerContainer,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = if (cfg.enabled && !cfg.allowCdtKey7) {
-                            "检测到 CDT Key 7 开启：当前未授权高风险忽略 CDT，开机自动补写会被跳过。可手动确认强制开启，或先恢复原厂 CDT；开启 CDT 期间原厂基线采集与 SCMI 核对仍保持禁用。"
-                        } else {
-                            "高风险提示：检测到 CDT Key 7 开启（叠加降压危险）。默认禁止开机自动补写，需点击下方“高风险开启自动写”并二次确认；开启 CDT 期间原厂基线采集与 SCMI 核对仍保持禁用。"
-                        },
+                        text = blockReason,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(10.dp),
                     )
@@ -889,7 +827,7 @@ private fun AutoRestoreCard(
                 Box {
                     OutlinedButton(
                         onClick = { menuExpanded = true },
-                        enabled = controlsEnabled && hardBlockReason == null && !needsReview && sets.isNotEmpty(),
+                        enabled = controlsEnabled && blockReason == null && !needsReview && sets.isNotEmpty(),
                     ) {
                         Text("目标 Set $displayedTarget")
                     }
@@ -901,7 +839,7 @@ private fun AutoRestoreCard(
                                     menuExpanded = false
                                     if (cfg.enabled) {
                                         if (profile.setId != cfg.targetSet) {
-                                            onUpdateAutoRestore(true, profile.setId, cdtKey7Risk || cfg.allowCdtKey7)
+                                            onUpdateAutoRestore(true, profile.setId)
                                         }
                                     } else {
                                         selectedTarget = profile.setId
@@ -913,20 +851,17 @@ private fun AutoRestoreCard(
                 }
                 if (cfg.enabled) {
                     OutlinedButton(
-                        onClick = { onUpdateAutoRestore(false, displayedTarget, false) },
+                        onClick = { onUpdateAutoRestore(false, displayedTarget) },
                         enabled = controlsEnabled,
                     ) {
                         Text("关闭开机自动写")
                     }
                 } else {
                     Button(
-                        onClick = {
-                            if (cdtKey7Risk) showCdtRiskDialog = true
-                            else onUpdateAutoRestore(true, displayedTarget, false)
-                        },
-                        enabled = controlsEnabled && hardBlockReason == null,
+                        onClick = { onUpdateAutoRestore(true, displayedTarget) },
+                        enabled = controlsEnabled && blockReason == null,
                     ) {
-                        Text(if (cdtKey7Risk) "高风险开启自动写" else "开启开机自动写")
+                        Text("开启开机自动写")
                     }
                 }
             }
@@ -1396,7 +1331,7 @@ internal fun ApplySetConfirmDialog(
 ) {
     val semantic = LocalVoltSetColors.current
     val globalIdx = snapshot.sdamGlobalIndex ?: return
-    val rawDec = (target.setId shl 4) or globalIdx
+    val rawDec = (target.setId shl 4) or target.setId
     val targetHexByte = rawDec or 0x88
     val currentHex = snapshot.reg7151Hex?.uppercase(Locale.US)?.let { "0x$it" } ?: "--"
     val targetHex = "0x%02X".format(Locale.US, targetHexByte)
@@ -1413,7 +1348,7 @@ internal fun ApplySetConfirmDialog(
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "CPU 目标为 Set ${target.setId}，Global 保持 $globalIdx。SDAM2 0x7151 将从 $currentHex 变为 $targetHex。",
+                    text = "CPU 与 Global 目标均为 Set ${target.setId}（写入时 Global 由 $globalIdx 同步为 ${target.setId}）。SDAM2 0x7151 将从 $currentHex 变为 $targetHex。",
                     style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
                 )
 

@@ -41,6 +41,28 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal class RootBackend(private val context: Context) {
+    /** 应用内状态目录：不再依赖 /data/adb/voltset。 */
+    private val stateDir: File by lazy { File(context.noBackupFilesDir, "voltset").apply { mkdirs() } }
+
+    @Volatile
+    private var stateMigrated = false
+
+    /** 首次运行时把旧的 /data/adb/voltset 内容迁到私有目录（存在才迁，幂等）。 */
+    private fun ensureStateDir() {
+        if (stateMigrated) return
+        stateMigrated = true
+        val target = stateDir.absolutePath
+        val cmd = "mkdir -p '$target' && chmod 700 '$target' && " +
+            "if [ -d /data/adb/voltset ] && [ ! -e '$target/persistent' ]; then " +
+            "cp -a /data/adb/voltset/. '$target'/ 2>/dev/null || true; fi"
+        runCatching {
+            ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start().also { proc ->
+                proc.outputStream.close()
+                proc.waitFor()
+            }
+        }
+    }
+
     private val bundle: File by lazy {
         File(context.filesDir, ASSET_ROOT).also { dir ->
             synchronized(bundleInstallLock) { installBundle(dir) }
@@ -158,12 +180,13 @@ internal class RootBackend(private val context: Context) {
             ) + listOfNotNull(pdpCdbSha256?.takeIf { cpussIndex != 1 }),
         )
         val kv = BackendOutput(output).values
-        check(kv["SDAM_CPUSS_IDX"] == cpussIndex.toString() && kv["SDAM_GLOBAL_IDX"] == globalIndex.toString()) {
+        // 后端写入时 Global 跟随档位（byte = (CPUSS<<4)|Global|0x88），因此回读应与 CPUSS 一致。
+        check(kv["SDAM_CPUSS_IDX"] == cpussIndex.toString() && kv["SDAM_GLOBAL_IDX"] == cpussIndex.toString()) {
             "写后读数与确认的 CPU / Global 档位不符，请刷新核对"
         }
         return OverrideWriteResult(
             sdamCpussIndex = cpussIndex,
-            sdamGlobalIndex = globalIndex,
+            sdamGlobalIndex = cpussIndex,
             reg7151Hex = kv["REG_7151"]?.takeIf { it != "unavailable" },
         )
     }
@@ -290,8 +313,16 @@ internal class RootBackend(private val context: Context) {
         }
     }
 
-    private fun backendArguments(args: List<String>): List<String> =
-        listOf("/system/bin/sh", File(bundle, "voltset.sh").path, bundle.path) + args
+    private fun backendArguments(args: List<String>): List<String> {
+        ensureStateDir()
+        return listOf(
+            "/system/bin/env",
+            "VOLTSET_STATE=${stateDir.absolutePath}",
+            "/system/bin/sh",
+            File(bundle, "voltset.sh").path,
+            bundle.path,
+        ) + args
+    }
 
     private fun parseStatusOutput(output: String): DeviceSnapshot {
         val reply = BackendOutput(output)

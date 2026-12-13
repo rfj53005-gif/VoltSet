@@ -29,8 +29,18 @@ android {
             .get()
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file("keystore/voltset-fix.jks")
+            storePassword = "voltsetfix"
+            keyAlias = "voltset"
+            keyPassword = "voltsetfix"
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

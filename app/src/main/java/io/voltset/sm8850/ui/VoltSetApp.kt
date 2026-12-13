@@ -276,7 +276,9 @@ internal fun VoltSetApp(
                                 onResetDefault = onRequestResetDefault,
                                 onReboot = onRequestReboot,
                                 onToggleExpanded = onToggleExpanded,
-                                onUpdateAutoRestore = onUpdateAutoRestore,
+                                onUpdateAutoRestore = { enabled, target ->
+                                    onUpdateAutoRestore(enabled, target, true)
+                                },
                                 onOpenCompatTab = { onSelectTab(VoltSetTab.COMPAT) },
                             )
                             VoltSetTab.VOLTAGE -> VoltageScreen(

@@ -59,7 +59,9 @@ internal class GpuEditorViewModel(application: Application) : AndroidViewModel(a
         viewModelScope.launch {
             try {
                 val snapshot = backend.readCurrent()
+                // 首次识别到的本机数据自动存为基准（其他机型/新装用户首次打开即固定 100 分）
                 val localBaseline = baselineStore.load(snapshot.source.device, snapshot.source.dtbIndex)
+                    ?: runCatching { baselineStore.save(snapshot) }.getOrNull()
                 val sameSource = previous.snapshot?.sameSource(snapshot) == true
                 if (!sameSource) {
                     undo.clear()
@@ -103,11 +105,11 @@ internal class GpuEditorViewModel(application: Application) : AndroidViewModel(a
                 it.copy(
                     localBaseline = saved,
                     useLocalBaseline = true,
-                    message = "已将当前镜像频压表保存为本机原厂基准",
+                    message = "已将当前镜像（含你的改动）保存为本机基准，用于对照后续修改",
                 )
             }
         }.onFailure { err ->
-            _state.update { it.copy(message = err.message ?: "保存本机原厂基准失败") }
+            _state.update { it.copy(message = err.message ?: "保存本机基准失败") }
         }
     }
 

@@ -64,7 +64,7 @@ internal class GpuBaselineStore(private val file: File) {
             voltages[null] = defaultBin?.let { voltages[it] } ?: voltages.values.maxBy { it.size }
         }
         val reference = GpuVoltageReference(
-            model = "${snapshot.source.device} (本机原厂)",
+            model = snapshot.source.device,
             build = snapshot.source.build,
             voltages = voltages,
             corners = corners,

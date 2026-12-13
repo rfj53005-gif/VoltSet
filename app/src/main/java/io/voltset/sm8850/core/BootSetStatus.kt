@@ -9,6 +9,16 @@ data class BootSetStatus(
     val scmiInferredIndex: Int? = null,
     val scmiInferenceSummary: String? = null,
 ) {
+    /** 本次开机应用内自动补写已把 SDAM 写回上次目标档（仅作来源标注）。 */
+    val autoRestoredThisBoot: Boolean
+        get() = stagedThisBootIndex != null && previousTargetIndex != null &&
+            stagedThisBootIndex == previousTargetIndex
+
+    /** 补写档与 SCMI 实测不一致：SDAM 写了，但固件可能没真正应用。 */
+    val scmiConflictsWithRestored: Boolean
+        get() = autoRestoredThisBoot && scmiInferredIndex != null &&
+            stagedThisBootIndex != null && scmiInferredIndex != stagedThisBootIndex
+
     /** Firmware cleared SDAM2 to 0 on reboot right after the user explicitly restored Set 1. */
     val stockResetToZeroAfterSet1: Boolean
         get() = previousTargetIndex == 1 && firstSdamIndex == 0
@@ -39,6 +49,7 @@ data class BootSetStatus(
 
     val runningIndex: Int?
         get() = firmwareIndex
+            ?: stagedThisBootIndex?.takeIf { it in 1..7 && autoRestoredThisBoot }
             ?: sdamConfirmedIndex
             ?: scmiInferredIndex?.takeIf { it in 1..7 }
 
