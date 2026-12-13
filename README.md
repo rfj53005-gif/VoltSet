@@ -1,4 +1,4 @@
-# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.5`)
+# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.6`)
 
 面向 **Qualcomm Snapdragon 8 Elite Gen 5 (`SM8850` / 6.12 Android 16)** 的纯本地 Root 降压、硬件限位分析、功耗监测与稳定性验证工具，同时提供 **Android 客户端 (Jetpack Compose)** 与 **KernelSU WebUI 模块 (`voltset-sm8850-ksu`)**。
 
@@ -7,14 +7,14 @@
 
 ---
 
-## 核心功能 (`v0.6.5`)
+## 核心功能 (`v0.6.6`)
 
 ### 1. CPU OEM Set 1–7 切换与双核簇实时频压解析
 - 通过 `XBL/PDP -> PMK8850 SDAM2 (0x7151) -> pdp_cdb OEM Set 1–7` 实现免刷 `pdp` 分区的官方降压档位切换（切换需重启生效）。
 - 自动提取并解码：
   - **`pdp_cdb`**：7 组 OEM Set 规则（`ALL` / `FREQ` / `PSTATE`、`cx_mv` / `mx_mv`）及 `OVERRIDE` 锁定检测与 SHA-256 指纹。
   - **`pdp` (`CFDB v3`)**：自动按本机 `Set 1` 基线匹配双核簇 PDP0 / PDP1 的硬件 `floor` / `ceil` 限位表，预估各 Set 在本机芯片体质下的实际有效降压范围。
-  - **SCMI 计划电压读取**：优先直读内核 `debugfs/energy_model`（零 `.ko`、全内核通用），不支持时自动切换匹配 `kmi` / 4K/16K 页大小的内嵌内核模块。
+  - **SCMI 计划电压读取与交互式平滑频压曲线**：优先直读内核 `debugfs/energy_model`（零 `.ko`、全内核通用），不支持时自动切换匹配 `kmi` / 4K/16K 页大小的内嵌内核模块；客户端内置 **小核 PDP0 / 大核 PDP1 全频点平滑拟合曲线**，支持 **频压曲线 (`mV`) / 降压差值 (`ΔmV`) / 硬件限位 (`[floor, ceil]`)** 三视图切换与逐档底线余量点选。
   - **`cdt` Key 7 检测**：识别工业测试档 (`SLT+ACD`)，防止与 OEM Set 叠加造成过度欠压。
   - **CPRH 老化熔丝校准 (`QFPROM`)**：结合 `socinfo` 与老化熔丝位判断芯片长期老化裕量与飘移趋势。
 
@@ -87,5 +87,5 @@ node --test ksu-module/test/core.test.mjs ksu-module/test/backend.test.mjs
 ### 3. 打包 KernelSU WebUI 模块
 ```bash
 ./scripts/build-ksu-module.sh
-# 输出产物：build/ksu/VoltSet-KSU-v0.6.5.zip（文件名随 version.properties 自动更新）
+# 输出产物：build/ksu/VoltSet-KSU-v0.6.6.zip（文件名随 version.properties 自动更新）
 ```

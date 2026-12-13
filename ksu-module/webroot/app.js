@@ -2,7 +2,7 @@
   'use strict';
 
   const C = window.VoltSetCore;
-  const APP_VERSION = 'v0.6.5 (KSU WebUI)';
+  const APP_VERSION = 'v0.6.6 (KSU WebUI)';
   const RESOLVE_BUNDLE =
     'MOD=/data/adb/modules/voltset; [ -r "$MOD/backend/voltset.sh" ] || MOD=/data/adb/modules_update/voltset; BUNDLE="$MOD/backend"; SH="$BUNDLE/voltset.sh"';
   const POWER_RECORDS_FILE = '/data/adb/voltset/persistent/power-records.csv';

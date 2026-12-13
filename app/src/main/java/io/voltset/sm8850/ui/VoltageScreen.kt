@@ -3,9 +3,12 @@ package io.voltset.sm8850.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Typeface
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,12 +53,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.voltset.sm8850.CpuStressMode
 import io.voltset.sm8850.R
 import io.voltset.sm8850.VoltSetUiState
@@ -1014,6 +1022,23 @@ private fun QptSparkline(history: List<QptInstantPower>) {
     }
 }
 
+private enum class CpuCurveMode(val label: String) {
+    VF("频压曲线"),
+    DELTA("降压差值"),
+    LIMITS("硬件限位"),
+}
+
+private data class CpuFittedSeries(
+    val rawBase: List<Pair<Int, Float>>,
+    val rawCur: List<Pair<Int, Float>>,
+    val rawDelta: List<Pair<Int, Float>>,
+    val fitBase: List<Pair<Int, Float>>,
+    val fitCur: List<Pair<Int, Float>>,
+    val fitDelta: List<Pair<Int, Float>>,
+    val fitFloor: List<Pair<Int, Float>>,
+    val fitCeil: List<Pair<Int, Float>>,
+)
+
 @Composable
 private fun CpuVoltageCurveCard(
     rows: List<VoltageDiffRow>,
@@ -1030,32 +1055,93 @@ private fun CpuVoltageCurveCard(
     if (clusterRows.size < 2) return
     val limits = if (activeCluster == 0) limits0 else limits1
 
-    val limitBounds = remember(clusterRows, limits) {
-        clusterRows.mapNotNull { r -> limits?.limitsByFreqKhz?.get(r.freqKhz)?.let { r.freqKhz to it } }
+    val hasBaseline = remember(clusterRows) { clusterRows.count { it.baselineMv != null } >= 2 }
+    val hasDelta = remember(clusterRows) { clusterRows.count { it.deltaMv != null } >= 2 }
+    val hasLimits = remember(clusterRows, limits) {
+        clusterRows.count { limits?.limitsByFreqKhz?.containsKey(it.freqKhz) == true } >= 2
     }
-    val hasBaseline = remember(clusterRows) { clusterRows.any { it.baselineMv != null } }
-    val allVoltages = buildList {
-        clusterRows.forEach { r ->
-            add(r.currentMv)
-            r.baselineMv?.let { add(it) }
-        }
-        limitBounds.forEach { (_, lim) ->
-            add(lim.cxFloorMv)
-            add(lim.cxCeilMv)
-        }
-    }
-    val minMv = allVoltages.minOrNull() ?: 400
-    val maxMv = allVoltages.maxOrNull()?.coerceAtLeast(minMv + 4) ?: 1100
-    val minFreq = clusterRows.first().freqKhz
-    val maxFreq = clusterRows.last().freqKhz.coerceAtLeast(minFreq + 1)
 
-    val currentColor = MaterialTheme.colorScheme.primary
-    val baseColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val bandColor = semantic.goodAccent.copy(alpha = 0.14f)
+    var mode by rememberSaveable { mutableStateOf(CpuCurveMode.VF) }
+    val effectiveMode = when (mode) {
+        CpuCurveMode.DELTA -> if (hasDelta) CpuCurveMode.DELTA else CpuCurveMode.VF
+        CpuCurveMode.LIMITS -> if (hasLimits) CpuCurveMode.LIMITS else CpuCurveMode.VF
+        CpuCurveMode.VF -> CpuCurveMode.VF
+    }
+
+    var selectedIndex by remember(activeCluster, clusterRows.size) { mutableIntStateOf(clusterRows.lastIndex) }
+    val safeIndex = selectedIndex.coerceIn(0, clusterRows.lastIndex)
+    val selected = clusterRows[safeIndex]
+    val selectedLimit = limits?.limitsByFreqKhz?.get(selected.freqKhz)
+
+    val series = remember(clusterRows, limits) {
+        val rawBase = mutableListOf<Pair<Int, Float>>()
+        val rawCur = mutableListOf<Pair<Int, Float>>()
+        val rawDelta = mutableListOf<Pair<Int, Float>>()
+        val rawFloor = mutableListOf<Pair<Int, Float>>()
+        val rawCeil = mutableListOf<Pair<Int, Float>>()
+
+        clusterRows.forEachIndexed { i, r ->
+            rawCur += i to r.currentMv.toFloat()
+            r.baselineMv?.let { rawBase += i to it.toFloat() }
+            r.deltaMv?.let { rawDelta += i to it.toFloat() }
+            limits?.limitsByFreqKhz?.get(r.freqKhz)?.let { lim ->
+                rawFloor += i to lim.cxFloorMv.toFloat()
+                rawCeil += i to lim.cxCeilMv.toFloat()
+            }
+        }
+
+        val fitBase = fitSmoothSeries(rawBase)
+        var fitCur = fitSmoothSeries(rawCur)
+        val fitDelta = fitSmoothSeries(rawDelta)
+        val fitFloor = fitSmoothSeries(rawFloor)
+        val fitCeil = fitSmoothSeries(rawCeil)
+
+        // Prevent fitted curve from crossing baseline when raw data never crosses
+        val rawBaseMap = rawBase.toMap()
+        val rawCurMap = rawCur.toMap()
+        val fitBaseMap = fitBase.toMap()
+        val shared = clusterRows.indices.filter { it in rawBaseMap && it in rawCurMap && it in fitBaseMap }
+        if (shared.isNotEmpty()) {
+            val allLe = shared.all { rawCurMap.getValue(it) <= rawBaseMap.getValue(it) }
+            val allGe = shared.all { rawCurMap.getValue(it) >= rawBaseMap.getValue(it) }
+            if (allLe) {
+                fitCur = fitCur.map { (idx, v) ->
+                    val bv = fitBaseMap[idx]
+                    idx to if (bv != null) minOf(v, bv) else v
+                }
+            } else if (allGe) {
+                fitCur = fitCur.map { (idx, v) ->
+                    val bv = fitBaseMap[idx]
+                    idx to if (bv != null) maxOf(v, bv) else v
+                }
+            }
+        }
+
+        CpuFittedSeries(
+            rawBase = rawBase,
+            rawCur = rawCur,
+            rawDelta = rawDelta,
+            fitBase = fitBase,
+            fitCur = fitCur,
+            fitDelta = fitDelta,
+            fitFloor = fitFloor,
+            fitCeil = fitCeil,
+        )
+    }
+
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val surfaceContainer = MaterialTheme.colorScheme.surfaceContainer
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val baselineColor = Color(0xFFD97706) // warm amber for stock baseline
+    val activeColor = semantic.goodAccent // vibrant emerald for undervolted curve
+    val warnAccent = semantic.warnBorder
+    val limitColor = MaterialTheme.colorScheme.primary
 
     Card(
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        colors = CardDefaults.cardColors(containerColor = surfaceColor),
         border = BorderStroke(1.dp, semantic.subtleBorder),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1063,27 +1149,56 @@ private fun CpuVoltageCurveCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Header + cluster switcher
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "频压曲线 (${if (activeCluster == 0) "小核 PDP0" else "大核 PDP1"})",
+                    text = "${if (activeCluster == 0) "小核 PDP0" else "大核 PDP1"} 频压曲线（${clusterRows.size} 档）",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
                 if (selectedClusterFilter == null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(
+                        CurveModePill(
+                            text = "PDP0",
                             selected = localCluster == 0,
                             onClick = { localCluster = 0 },
-                            label = { Text("PDP0") },
                         )
-                        FilterChip(
+                        CurveModePill(
+                            text = "PDP1",
                             selected = localCluster == 1,
                             onClick = { localCluster = 1 },
-                            label = { Text("PDP1") },
+                        )
+                    }
+                }
+            }
+
+            // View mode switcher (频压曲线 / 降压差值 / 硬件限位) + legend
+            if (hasDelta || hasLimits) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    CurveModePill(
+                        text = CpuCurveMode.VF.label,
+                        selected = effectiveMode == CpuCurveMode.VF,
+                        onClick = { mode = CpuCurveMode.VF },
+                    )
+                    if (hasDelta) {
+                        CurveModePill(
+                            text = CpuCurveMode.DELTA.label,
+                            selected = effectiveMode == CpuCurveMode.DELTA,
+                            onClick = { mode = CpuCurveMode.DELTA },
+                        )
+                    }
+                    if (hasLimits) {
+                        CurveModePill(
+                            text = CpuCurveMode.LIMITS.label,
+                            selected = effectiveMode == CpuCurveMode.LIMITS,
+                            onClick = { mode = CpuCurveMode.LIMITS },
                         )
                     }
                 }
@@ -1093,71 +1208,428 @@ private fun CpuVoltageCurveCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text("当前计划电压", style = MaterialTheme.typography.labelSmall, color = currentColor)
-                if (hasBaseline) {
-                    Text("原厂基线 (虚线)", style = MaterialTheme.typography.labelSmall, color = baseColor)
+                when (effectiveMode) {
+                    CpuCurveMode.VF -> {
+                        if (hasBaseline) CurveLegendItem(color = baselineColor, label = "原厂基线")
+                        CurveLegendItem(color = activeColor, label = "当前电压")
+                    }
+                    CpuCurveMode.DELTA -> {
+                        CurveLegendItem(color = baselineColor, label = "基线 0 mV", dashed = true)
+                        CurveLegendItem(color = activeColor, label = "降压幅度 (ΔmV)")
+                    }
+                    CpuCurveMode.LIMITS -> {
+                        CurveLegendItem(color = limitColor.copy(alpha = 0.28f), label = "硬件限位 [floor, ceil]", band = true)
+                        if (hasBaseline) CurveLegendItem(color = baselineColor, label = "原厂基线")
+                        CurveLegendItem(color = activeColor, label = "当前电压")
+                    }
                 }
-                if (limitBounds.size >= 2) {
-                    Text("硬件限位 [floor, ceil]", style = MaterialTheme.typography.labelSmall, color = semantic.goodAccent)
+            }
+
+            // Interactive readout strip for selected CPU frequency
+            val delta = selected.deltaMv
+            val (badgeBg, badgeFg, badgeText) = when {
+                delta != null && delta < 0 -> Triple(semantic.goodContainer, semantic.onGoodContainer, "$delta mV")
+                delta != null && delta > 0 -> Triple(semantic.warnContainer, semantic.onWarnContainer, "+$delta mV")
+                delta == 0 -> Triple(surfaceColor, onSurfaceVariant, "0 mV")
+                selected.expectedCdbCxMv != null -> Triple(
+                    surfaceColor,
+                    onSurfaceVariant,
+                    "目标 ${formatSignedMv(selected.expectedCdbCxMv)}",
+                )
+                else -> Triple(surfaceColor, onSurfaceVariant, null)
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = surfaceContainer,
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = formatFreqMhz(selected.freqKhz),
+                                style = MaterialTheme.typography.labelLarge.merge(TabularStyle),
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            badgeText?.let {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(badgeBg)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = it,
+                                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = badgeFg,
+                                    )
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            CurveStepButton(
+                                label = "▼",
+                                enabled = safeIndex > 0,
+                                onClick = { selectedIndex = (safeIndex - 1).coerceAtLeast(0) },
+                            )
+                            CurveStepButton(
+                                label = "▲",
+                                enabled = safeIndex < clusterRows.lastIndex,
+                                onClick = { selectedIndex = (safeIndex + 1).coerceAtMost(clusterRows.lastIndex) },
+                            )
+                        }
+                    }
+                    val detailLine = buildString {
+                        if (selected.baselineMv != null) {
+                            append("原厂基线 ${selected.baselineMv} mV → 当前 ${selected.currentMv} mV")
+                        } else {
+                            append("当前计划电压 ${selected.currentMv} mV")
+                        }
+                        selected.expectedCdbCxMv?.let {
+                            append(" · 表定 ${formatSignedMv(it)}")
+                        }
+                    }
+                    Text(
+                        text = detailLine,
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        fontFamily = FontFamily.Monospace,
+                        color = onSurfaceVariant,
+                    )
+                    selectedLimit?.let { lim ->
+                        val headroom = selected.currentMv - lim.cxFloorMv
+                        val headroomText = if (headroom <= 0) "已触硬件底线" else "距底线 +$headroom mV"
+                        val acdSuffix = if (lim.olvAcdMarginMv > 0) " · ACD ${lim.olvAcdMarginMv} mV" else ""
+                        Text(
+                            text = "硬件限位 ${lim.cxFloorMv}–${lim.cxCeilMv} mV · $headroomText$acdSuffix",
+                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                            fontFamily = FontFamily.Monospace,
+                            color = onSurfaceVariant.copy(alpha = 0.85f),
+                        )
+                    }
                 }
+            }
+
+            // Interactive Canvas: Y-axis = Every CPU frequency (MHz), X-axis = Voltage (mV) or Delta (ΔmV)
+            val density = LocalDensity.current
+            val yFontSp = when {
+                clusterRows.size >= 32 -> 8.2f
+                clusterRows.size >= 22 -> 9.0f
+                else -> 10.5f
+            }
+            val rowPitchDp = when {
+                clusterRows.size >= 32 -> 13
+                clusterRows.size >= 22 -> 14
+                else -> 16
+            }
+            val yLabelPaintNormal = remember(onSurfaceVariant, density, yFontSp) {
+                AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = onSurfaceVariant.toArgb()
+                    textSize = with(density) { yFontSp.sp.toPx() }
+                    textAlign = AndroidPaint.Align.RIGHT
+                    typeface = Typeface.MONOSPACE
+                }
+            }
+            val yLabelPaintActive = remember(onSurface, density, yFontSp) {
+                AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = onSurface.toArgb()
+                    textSize = with(density) { (yFontSp + 0.6f).sp.toPx() }
+                    textAlign = AndroidPaint.Align.RIGHT
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                }
+            }
+            val xLabelPaint = remember(onSurfaceVariant, density) {
+                AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = onSurfaceVariant.toArgb()
+                    textSize = with(density) { 10f.sp.toPx() }
+                    textAlign = AndroidPaint.Align.CENTER
+                    typeface = Typeface.MONOSPACE
+                }
+            }
+
+            val padLeftPx = with(density) { 44.dp.toPx() }
+            val padRightPx = with(density) { 14.dp.toPx() }
+            val padTopPx = with(density) { 12.dp.toPx() }
+            val padBottomPx = with(density) { 26.dp.toPx() }
+            val chartHeightDp = (clusterRows.size * rowPitchDp + 40).coerceIn(250, 480).dp
+
+            fun pickNearestRow(touchY: Float, totalHeight: Float) {
+                val ch = (totalHeight - padTopPx - padBottomPx).coerceAtLeast(1f)
+                val raw = ((padTopPx + ch - touchY) / ch) * (clusterRows.size - 1)
+                selectedIndex = raw.roundToInt().coerceIn(0, clusterRows.lastIndex)
             }
 
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(112.dp)
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                    .height(chartHeightDp)
+                    .pointerInput(clusterRows.size, padTopPx, padBottomPx) {
+                        detectTapGestures { offset ->
+                            pickNearestRow(offset.y, size.height.toFloat())
+                        }
+                    },
             ) {
-                fun pt(freqKhz: Long, mv: Int): Offset {
-                    val x = (freqKhz - minFreq).toFloat() / (maxFreq - minFreq).toFloat() * size.width
-                    val y = size.height - (mv - minMv).toFloat() / (maxMv - minMv).toFloat() * size.height
-                    return Offset(x, y)
-                }
+                val cw = (size.width - padLeftPx - padRightPx).coerceAtLeast(1f)
+                val ch = (size.height - padTopPx - padBottomPx).coerceAtLeast(1f)
+                fun yOf(i: Int): Float = padTopPx + ch - (i.toFloat() / (clusterRows.size - 1)) * ch
 
-                if (limitBounds.size >= 2) {
-                    val band = Path()
-                    limitBounds.forEachIndexed { idx, (freq, lim) ->
-                        val p = pt(freq, lim.cxCeilMv)
-                        if (idx == 0) band.moveTo(p.x, p.y) else band.lineTo(p.x, p.y)
-                    }
-                    for (idx in limitBounds.lastIndex downTo 0) {
-                        val (freq, lim) = limitBounds[idx]
-                        val p = pt(freq, lim.cxFloorMv)
-                        band.lineTo(p.x, p.y)
-                    }
-                    band.close()
-                    drawPath(band, color = bandColor)
-                }
-
-                if (hasBaseline) {
-                    val dashed = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))
-                    val basePts = clusterRows.mapNotNull { r -> r.baselineMv?.let { pt(r.freqKhz, it) } }
-                    for (i in 1 until basePts.size) {
-                        drawLine(baseColor, basePts[i - 1], basePts[i], strokeWidth = 2.dp.toPx(), pathEffect = dashed)
+                val allX = buildList {
+                    when (effectiveMode) {
+                        CpuCurveMode.VF -> {
+                            series.rawCur.forEach { add(it.second) }
+                            series.rawBase.forEach { add(it.second) }
+                            series.fitCur.forEach { add(it.second) }
+                            series.fitBase.forEach { add(it.second) }
+                        }
+                        CpuCurveMode.DELTA -> {
+                            add(0f)
+                            series.rawDelta.forEach { add(it.second) }
+                            series.fitDelta.forEach { add(it.second) }
+                        }
+                        CpuCurveMode.LIMITS -> {
+                            series.rawCur.forEach { add(it.second) }
+                            series.rawBase.forEach { add(it.second) }
+                            series.fitFloor.forEach { add(it.second) }
+                            series.fitCeil.forEach { add(it.second) }
+                        }
                     }
                 }
+                val rawMinX = allX.minOrNull() ?: 0f
+                val rawMaxX = allX.maxOrNull() ?: 1f
+                val minSpan = if (effectiveMode == CpuCurveMode.DELTA) 8f else 20f
+                val spanX = (rawMaxX - rawMinX).coerceAtLeast(minSpan)
+                val minX = if (effectiveMode == CpuCurveMode.DELTA && rawMaxX == rawMinX) {
+                    rawMinX - 4f
+                } else {
+                    rawMinX - spanX * 0.06f
+                }
+                val maxX = if (effectiveMode == CpuCurveMode.DELTA && rawMaxX == rawMinX) {
+                    rawMaxX + 4f
+                } else {
+                    rawMaxX + spanX * 0.06f
+                }
+                fun xOf(v: Float): Float = padLeftPx + ((v - minX) / (maxX - minX)) * cw
 
-                val curPts = clusterRows.map { pt(it.freqKhz, it.currentMv) }
-                for (i in 1 until curPts.size) {
-                    drawLine(currentColor, curPts[i - 1], curPts[i], strokeWidth = 2.2.dp.toPx())
+                val axisY = padTopPx + ch
+                val dashedGrid = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()))
+
+                // Vertical dashed gridlines + X-axis voltage / delta labels
+                val tickCount = if (effectiveMode == CpuCurveMode.DELTA) 4 else 5
+                val tickLo = if (effectiveMode == CpuCurveMode.DELTA && rawMaxX == rawMinX) -4f else rawMinX
+                val tickHi = if (effectiveMode == CpuCurveMode.DELTA && rawMaxX == rawMinX) 4f else rawMaxX
+                val xTicks = (0..tickCount).map { step ->
+                    val v = tickLo + (tickHi - tickLo) * step / tickCount.toFloat()
+                    val rounded = v.roundToInt()
+                    val lbl = if (effectiveMode == CpuCurveMode.DELTA && rounded > 0) "+$rounded" else rounded.toString()
+                    v to lbl
+                }.distinctBy { it.second }
+
+                for ((xv, label) in xTicks) {
+                    val x = xOf(xv)
+                    drawLine(
+                        color = gridColor.copy(alpha = 0.55f),
+                        start = Offset(x, padTopPx),
+                        end = Offset(x, axisY),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = dashedGrid,
+                    )
+                    drawLine(
+                        color = onSurfaceVariant.copy(alpha = 0.55f),
+                        start = Offset(x, axisY),
+                        end = Offset(x, axisY + 3.dp.toPx()),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                    drawContext.canvas.nativeCanvas.drawText(
+                        label,
+                        x,
+                        axisY + 15.dp.toPx(),
+                        xLabelPaint,
+                    )
+                }
+
+                // Axes baselines
+                drawLine(
+                    color = gridColor,
+                    start = Offset(padLeftPx, padTopPx),
+                    end = Offset(padLeftPx, axisY),
+                    strokeWidth = 1.dp.toPx(),
+                )
+                drawLine(
+                    color = gridColor,
+                    start = Offset(padLeftPx, axisY),
+                    end = Offset(size.width - padRightPx, axisY),
+                    strokeWidth = 1.dp.toPx(),
+                )
+
+                // Every single CPU frequency row: subtle horizontal guide + crisp upright MHz label
+                clusterRows.forEachIndexed { i, row ->
+                    val y = yOf(i)
+                    drawLine(
+                        color = gridColor.copy(alpha = 0.24f),
+                        start = Offset(padLeftPx, y),
+                        end = Offset(size.width - padRightPx, y),
+                        strokeWidth = 0.8.dp.toPx(),
+                    )
+                    drawLine(
+                        color = onSurfaceVariant.copy(alpha = 0.50f),
+                        start = Offset(padLeftPx - 3.dp.toPx(), y),
+                        end = Offset(padLeftPx, y),
+                        strokeWidth = 0.9.dp.toPx(),
+                    )
+                    val paint = if (i == safeIndex) yLabelPaintActive else yLabelPaintNormal
+                    val mhzLabel = (row.freqKhz / 1000.0).roundToInt().toString()
+                    drawContext.canvas.nativeCanvas.drawText(
+                        mhzLabel,
+                        padLeftPx - 6.dp.toPx(),
+                        y + paint.textSize * 0.35f,
+                        paint,
+                    )
+                }
+
+                // Draw mode-specific bands & smooth fitted curves
+                when (effectiveMode) {
+                    CpuCurveMode.VF, CpuCurveMode.LIMITS -> {
+                        if (effectiveMode == CpuCurveMode.LIMITS &&
+                            series.fitFloor.size >= 2 &&
+                            series.fitCeil.size == series.fitFloor.size
+                        ) {
+                            val floorPts = series.fitFloor.map { (i, v) -> Offset(xOf(v), yOf(i)) }
+                            val ceilPts = series.fitCeil.map { (i, v) -> Offset(xOf(v), yOf(i)) }
+                            drawSmoothBandBetween(ceilPts, floorPts, limitColor.copy(alpha = 0.11f))
+                            val limitDash = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx()))
+                            drawSmoothCurvePath(floorPts, limitColor.copy(alpha = 0.45f), 1.2f, limitDash)
+                            drawSmoothCurvePath(ceilPts, limitColor.copy(alpha = 0.45f), 1.2f, limitDash)
+                        }
+
+                        val baseFitPts = series.fitBase.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                        val curFitPts = series.fitCur.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                        val baseRealPts = series.rawBase.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                        val curRealPts = series.rawCur.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+
+                        val baseByIdx = baseFitPts.toMap()
+                        val curByIdx = curFitPts.toMap()
+                        val shared = clusterRows.indices.filter { it in baseByIdx && it in curByIdx }
+                        if (shared.size >= 2) {
+                            drawSmoothBandBetween(
+                                firstCurve = shared.map { baseByIdx.getValue(it) },
+                                secondCurve = shared.map { curByIdx.getValue(it) },
+                                color = activeColor.copy(alpha = 0.15f),
+                            )
+                        }
+
+                        // Active horizontal crosshair
+                        val guideY = yOf(safeIndex)
+                        drawLine(
+                            color = onSurfaceVariant.copy(alpha = 0.65f),
+                            start = Offset(padLeftPx, guideY),
+                            end = Offset(size.width - padRightPx, guideY),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
+                        )
+
+                        drawSmoothCurvePath(baseFitPts.map { it.second }, baselineColor, 2.0f)
+                        drawSmoothCurvePath(curFitPts.map { it.second }, activeColor, 2.4f)
+
+                        for ((idx, pt) in baseRealPts) {
+                            if (idx == safeIndex) continue
+                            val r = 1.8.dp.toPx()
+                            drawCircle(color = surfaceColor.copy(alpha = 0.85f), radius = r + 0.7.dp.toPx(), center = pt)
+                            drawCircle(color = baselineColor.copy(alpha = 0.58f), radius = r, center = pt)
+                        }
+                        for ((idx, pt) in curRealPts) {
+                            if (idx == safeIndex) continue
+                            val r = 1.9.dp.toPx()
+                            drawCircle(color = surfaceColor.copy(alpha = 0.85f), radius = r + 0.7.dp.toPx(), center = pt)
+                            drawCircle(color = activeColor.copy(alpha = 0.64f), radius = r, center = pt)
+                        }
+                        baseRealPts.firstOrNull { it.first == safeIndex }?.second?.let { pt ->
+                            val r = 4.0.dp.toPx()
+                            drawCircle(color = surfaceColor, radius = r + 1.3.dp.toPx(), center = pt)
+                            drawCircle(color = baselineColor, radius = r, center = pt)
+                        }
+                        curRealPts.firstOrNull { it.first == safeIndex }?.second?.let { pt ->
+                            val r = 4.6.dp.toPx()
+                            drawCircle(color = surfaceColor, radius = r + 1.3.dp.toPx(), center = pt)
+                            drawCircle(color = activeColor, radius = r, center = pt)
+                        }
+                    }
+
+                    CpuCurveMode.DELTA -> {
+                        val zeroX = xOf(0f)
+                        val deltaFitPts = series.fitDelta.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                        val deltaRealPts = series.rawDelta.map { (i, v) -> Triple(i, v, Offset(xOf(v), yOf(i))) }
+
+                        if (deltaFitPts.size >= 2) {
+                            val zeroCurve = deltaFitPts.map { (i, _) -> Offset(zeroX, yOf(i)) }
+                            val avgDelta = series.rawDelta.map { it.second }.average()
+                            val bandTint = if (avgDelta <= 0.0) activeColor else warnAccent
+                            drawSmoothBandBetween(
+                                firstCurve = zeroCurve,
+                                secondCurve = deltaFitPts.map { it.second },
+                                color = bandTint.copy(alpha = 0.15f),
+                            )
+                        }
+
+                        // Vertical 0 mV baseline reference
+                        drawLine(
+                            color = baselineColor.copy(alpha = 0.85f),
+                            start = Offset(zeroX, padTopPx),
+                            end = Offset(zeroX, axisY),
+                            strokeWidth = 1.5.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 3.dp.toPx())),
+                        )
+
+                        // Active horizontal crosshair
+                        val guideY = yOf(safeIndex)
+                        drawLine(
+                            color = onSurfaceVariant.copy(alpha = 0.65f),
+                            start = Offset(padLeftPx, guideY),
+                            end = Offset(size.width - padRightPx, guideY),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
+                        )
+
+                        drawSmoothCurvePath(deltaFitPts.map { it.second }, activeColor, 2.4f)
+
+                        for ((idx, dv, pt) in deltaRealPts) {
+                            if (idx == safeIndex) continue
+                            val r = 2.0.dp.toPx()
+                            val dotColor = if (dv > 0f) warnAccent else activeColor
+                            drawCircle(color = surfaceColor.copy(alpha = 0.85f), radius = r + 0.7.dp.toPx(), center = pt)
+                            drawCircle(color = dotColor.copy(alpha = 0.70f), radius = r, center = pt)
+                        }
+                        deltaRealPts.firstOrNull { it.first == safeIndex }?.let { (_, dv, pt) ->
+                            val r = 4.6.dp.toPx()
+                            val dotColor = if (dv > 0f) warnAccent else activeColor
+                            drawCircle(color = surfaceColor, radius = r + 1.3.dp.toPx(), center = pt)
+                            drawCircle(color = dotColor, radius = r, center = pt)
+                        }
+                    }
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "${formatFreqMhz(minFreq)} · ${minMv} mV",
-                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = "${formatFreqMhz(maxFreq)} · ${maxMv} mV",
-                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            val caption = when (effectiveMode) {
+                CpuCurveMode.VF -> "平滑拟合曲线 + 实测散点 · 点击频点行或 ▲▼ 查看详情（纵轴：MHz · 横轴：电压 mV，越靠左电压越低）"
+                CpuCurveMode.DELTA -> "平滑拟合曲线 + 实测散点 · 点击频点行或 ▲▼ 查看详情（纵轴：MHz · 横轴：基线差值 ΔmV，越靠左降压越深）"
+                CpuCurveMode.LIMITS -> "含 pdp 固件硬件限位 [floor, ceil] · 点击频点行或 ▲▼ 查看详情（纵轴：MHz · 横轴：电压 mV）"
             }
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.labelSmall,
+                color = onSurfaceVariant,
+            )
         }
     }
 }
