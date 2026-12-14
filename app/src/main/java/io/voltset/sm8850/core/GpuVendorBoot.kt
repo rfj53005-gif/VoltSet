@@ -82,6 +82,12 @@ internal class GpuVendorBoot private constructor(
             .map { it.original.frequencyHz }.filter { it > 0 }.toSet()
     }?.index
 
+    // Keep a valid manual choice, otherwise prefer the runtime-matched table over the first table.
+    fun editorBin(selected: Int?, active: Int?): GpuBin =
+        bins.firstOrNull { it.index == selected }
+            ?: bins.firstOrNull { it.index == active }
+            ?: bins.first()
+
     fun rows(draft: GpuDraft, bin: Int): List<GpuRow> = draft.bins[bin] ?: baseRows.getValue(bin)
     fun values(draft: GpuDraft, id: GpuTableId): List<Long> = draft.tables[id] ?: baseTables.getValue(id).original
 

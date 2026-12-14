@@ -38,9 +38,6 @@ internal class GpuBaselineStore(private val file: File) {
             }
         }
         if (voltages.isEmpty()) return null
-        if (!voltages.containsKey(null)) {
-            voltages[null] = voltages.values.maxBy { it.size }
-        }
         GpuVoltageReference(model = model, build = build, voltages = voltages, corners = corners)
     }.getOrNull()
 
@@ -60,8 +57,9 @@ internal class GpuBaselineStore(private val file: File) {
         val defaultBin = snapshot.activeBin?.let { idx ->
             snapshot.image.bins.firstOrNull { it.index == idx }?.speedBin
         }
-        if (!voltages.containsKey(null)) {
-            voltages[null] = defaultBin?.let { voltages[it] } ?: voltages.values.maxBy { it.size }
+        // If runtime matching is ambiguous, do not invent a shared baseline from another bin.
+        if (null !in voltages && defaultBin != null) {
+            voltages[defaultBin]?.let { voltages[null] = it }
         }
         val reference = GpuVoltageReference(
             model = "${snapshot.source.device} (本机原厂)",

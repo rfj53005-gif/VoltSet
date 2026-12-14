@@ -67,8 +67,10 @@ internal class GpuEditorViewModel(application: Application) : AndroidViewModel(a
                 }
                 _state.value = previous.copy(
                     snapshot = snapshot,
-                    selectedBin = if (sameSource) previous.selectedBin else
-                        snapshot.activeBin ?: snapshot.image.bins.first().index,
+                    selectedBin = snapshot.image.editorBin(
+                        selected = previous.selectedBin.takeIf { sameSource },
+                        active = snapshot.activeBin,
+                    ).index,
                     draft = if (sameSource) previous.draft else GpuDraft(),
                     incoming = null, loading = false, loadError = null,
                     canUndo = undo.isNotEmpty(), canRedo = redo.isNotEmpty(),

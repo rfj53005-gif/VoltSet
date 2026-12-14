@@ -48,6 +48,25 @@ class GpuFactoryReferenceTest {
     }
 
     @Test
+    fun referenceUsesExactThenDefaultButNeverAnUnrelatedBin() {
+        val base = checkNotNull(GpuFactoryReference.voltageForSoc("SM8850", null))
+        val exact = mapOf(700_000_000L to 192L)
+        val shared = mapOf(700_000_000L to 224L, 900_000_000L to 256L)
+        val sparse = base.copy(voltages = mapOf(221L to exact, 252L to emptyMap()))
+
+        assertEquals(exact, sparse.levelsFor(221L))
+        assertTrue(sparse.levelsFor(252L).isEmpty())
+        assertTrue(sparse.levelsFor(999L).isEmpty())
+        assertTrue(sparse.levelsFor(null).isEmpty())
+
+        val withDefault = sparse.copy(voltages = sparse.voltages + (null to shared))
+        // Exact tables stay intact; do not borrow missing frequencies from another bin.
+        assertEquals(exact, withDefault.levelsFor(221L))
+        assertEquals(shared, withDefault.levelsFor(252L))
+        assertEquals(shared, withDefault.levelsFor(999L))
+    }
+
+    @Test
     fun acdStillRequiresItsVerifiedDeviceBuildAndDtb() {
         val myron = popsicle.copy(
             device = "myron",

@@ -9,7 +9,8 @@ internal data class GpuVoltageReference(
     val voltages: Map<Long?, Map<Long, Long>>,
     val corners: GpuVoltageCorners,
 ) {
-    fun levelsFor(speedBin: Long?): Map<Long, Long> = voltages[speedBin] ?: voltages.getValue(null)
+    fun levelsFor(speedBin: Long?): Map<Long, Long> =
+        voltages[speedBin]?.takeIf { it.isNotEmpty() } ?: voltages[null].orEmpty()
 }
 
 internal object GpuFactoryReference {

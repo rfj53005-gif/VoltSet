@@ -37,6 +37,19 @@ class GpuVendorBootTest {
     }
 
     @Test
+    fun editorPrefersRuntimeTableWhenSelectionIsMissingOrStale() {
+        val image = vendorBoot(tree(1_100_000_000)).read(0)
+        val runtime = image.matchRuntimeBin(setOf(1_075_000_000L, 700_000_000L, 500_000_000L))
+        assertEquals(1, runtime)
+        assertEquals(1, image.editorBin(null, runtime).index)
+        assertEquals(1, image.editorBin(999, runtime).index)
+        assertEquals(0, image.editorBin(0, runtime).index)
+        assertEquals(0, image.editorBin(null, 999).index)
+        assertEquals(1_075_000_000L, image.rows(GpuDraft(), image.editorBin(null, runtime).index)
+            .first().value.frequencyHz)
+    }
+
+    @Test
     fun staleDtbIsRejectedBeforePatch() {
         val fixture = vendorBoot(tree(900_000_000), tree(1_100_000_000))
         val table = fixture.read(index = 1)

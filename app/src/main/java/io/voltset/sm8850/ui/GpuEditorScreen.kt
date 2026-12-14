@@ -108,13 +108,13 @@ internal fun GpuEditorScreen(
         return
     }
     val image = snapshot.image
-    val bin = image.bins.firstOrNull { it.index == state.selectedBin } ?: image.bins.first()
+    val bin = image.editorBin(state.selectedBin, snapshot.activeBin)
     val reference = if (state.useLocalBaseline && state.localBaseline != null) {
         state.localBaseline
     } else {
         snapshot.voltageReference ?: state.localBaseline
     }
-    val stockLevels = reference?.levelsFor(bin.speedBin)
+    val stockLevels = reference?.levelsFor(bin.speedBin)?.takeIf { it.isNotEmpty() }
     val voltageCorners = snapshot.voltageCorners
     val sourceRows = image.rows(GpuDraft(), bin.index)
     val rows = image.rows(state.draft, bin.index)
@@ -204,12 +204,14 @@ internal fun GpuEditorScreen(
                         }
                     }
                     item {
-                        val sharedFrequencies = reference?.voltages?.containsKey(bin.speedBin) == false
+                        val sharedFrequencies = reference?.voltages?.get(bin.speedBin).isNullOrEmpty() &&
+                            stockLevels != null
                         VoltageScoreCard(
                             reference = reference,
                             source = sourceScore,
                             draft = draftScore,
                             sharedFrequencies = sharedFrequencies,
+                            hasReferenceLevels = stockLevels != null,
                             hasGenericReference = snapshot.voltageReference != null,
                             hasLocalBaseline = state.localBaseline != null,
                             useLocalBaseline = state.useLocalBaseline || snapshot.voltageReference == null,
@@ -430,6 +432,7 @@ private fun VoltageScoreCard(
     source: GpuVoltageScore?,
     draft: GpuVoltageScore?,
     sharedFrequencies: Boolean,
+    hasReferenceLevels: Boolean,
     hasGenericReference: Boolean,
     hasLocalBaseline: Boolean,
     useLocalBaseline: Boolean,
@@ -472,7 +475,11 @@ private fun VoltageScoreCard(
             }
             if (source == null || reference == null) {
                 Text(
-                    if (reference == null) "当前芯片平台暂无评分基准（可点击右上角保存本机镜像为基准）" else "未读到 GFX 电压档位表",
+                    when {
+                        reference == null -> "当前芯片平台暂无评分基准（可点击右上角保存本机镜像为基准）"
+                        !hasReferenceLevels -> "当前芯片分档暂无可用基准，已保留本表频点，不显示评分"
+                        else -> "未读到 GFX 电压档位表"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                 )
             } else {
@@ -482,6 +489,9 @@ private fun VoltageScoreCard(
                 }
                 val label = if (useLocalBaseline) "本机" else if (sharedFrequencies) "通用基准" else "基准"
                 Text("$label ${reference.model} · ${reference.build}", style = MaterialTheme.typography.bodySmall)
+                if (sharedFrequencies) {
+                    Text("当前分档无专属基准，使用共享频点基准比较。", style = MaterialTheme.typography.bodySmall)
+                }
                 val estimated = source.estimate != null || draft?.estimate != null
                 Text(
                     if (estimated) "基准 100 分 · 曲线按重叠频段的 GFX 档差积分"
