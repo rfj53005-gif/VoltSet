@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,7 +47,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -54,6 +60,7 @@ import io.voltset.sm8850.VoltSetUiState
 import io.voltset.sm8850.core.AdjustMode
 import io.voltset.sm8850.core.AutoRestoreSnapshot
 import io.voltset.sm8850.core.BaselineSource
+import io.voltset.sm8850.core.BootSetStatus
 import io.voltset.sm8850.core.CdtState
 import io.voltset.sm8850.core.CdtStatus
 import io.voltset.sm8850.core.ClusterSetEstimate
@@ -90,7 +97,7 @@ internal fun SetsScreen(
     }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item(key = "hero") {
@@ -105,6 +112,12 @@ internal fun SetsScreen(
                     snapshot.activeBootSet?.let(onApplySet)
                 },
             )
+        }
+
+        if (snapshot.cdtStatus.key7Enabled || snapshot.cdtStatus.state == CdtState.CORRUPT) {
+            item(key = "cdt_warn") {
+                CdtWarningBanner(cdt = snapshot.cdtStatus)
+            }
         }
 
         item(key = "compat_strip") {
@@ -146,12 +159,6 @@ internal fun SetsScreen(
             }
         }
 
-        if (snapshot.cdtStatus.key7Enabled || snapshot.cdtStatus.state == CdtState.CORRUPT) {
-            item(key = "cdt_warn") {
-                CdtWarningBanner(cdt = snapshot.cdtStatus)
-            }
-        }
-
         val cdbOverride = snapshot.pdpCdb?.overrideSetId
         if (cdbOverride != null && cdbOverride != 0) {
             item(key = "cdb_override_warn") {
@@ -180,17 +187,21 @@ internal fun SetsScreen(
             }
         } else if (sets.isNotEmpty()) {
             item(key = "section_header") {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(start = 2.dp, top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
                         text = "OEM 预设档位 (${sets.size} 组)",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        "选择只影响下次开机；SDAM 读回不是生效确认。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -199,11 +210,8 @@ internal fun SetsScreen(
                 val isRunningSet = profile.setId == snapshot.bootCpussIndex
                 VoltageSetCard(
                     profile = profile,
-                    bootLabel = when (profile.setId) {
-                        snapshot.bootSet.firmwareIndex -> "固件锁定"
-                        snapshot.bootCpussIndex -> if (snapshot.bootSet.inferredFromScmi) "SCMI 实测生效" else "开机推定"
-                        else -> null
-                    },
+                    bootLabel = snapshot.bootSet.displayBootLabel().takeIf { isRunningSet },
+                    bootVerified = snapshot.bootSet.powerRecordSetIndex == profile.setId,
                     isSdamTarget = snapshot.sdamCpussIndex == profile.setId,
                     isPending = snapshot.pendingSetIndex == profile.setId,
                     measuredPdp0 = pdp0Measured.takeIf { isRunningSet && it.minDeltaMv != null && it.maxDeltaMv != null },
@@ -315,7 +323,6 @@ private fun StatusHeroCard(
     val bootIndex = boot.runningIndex
     val liveIndex = snapshot.sdamCpussIndex
     val pendingIndex = snapshot.pendingSetIndex
-    val hex = snapshot.reg7151Hex?.uppercase(Locale.US)?.let { "0x$it" } ?: "—"
 
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -327,44 +334,13 @@ private fun StatusHeroCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("开机档位", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                CdtBadgeChip(cdtStatus = snapshot.cdtStatus)
-            }
-
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SetReadout(
-                    label = "本次开机",
-                    value = bootIndex?.let { "Set $it" } ?: "待确认",
-                    detail = when {
-                        boot.firmwareIndex != null -> "固件锁定"
-                        boot.inferredFromScmi -> "SCMI 实测确认"
-                        boot.stockResetToZeroAfterSet1 && bootIndex == 1 -> "还原 Set 1 后默认档"
-                        bootIndex != null -> "首次 SDAM 读回推定"
-                        boot.firstSdamIndex == 0 && boot.previousTargetIndex == null -> "SDAM 初始索引 0"
-                        else -> "需核对开机档"
-                    },
-                    container = MaterialTheme.colorScheme.primaryContainer,
-                    content = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.weight(1f),
-                )
-                SetReadout(
-                    label = "SDAM 当前读回",
-                    value = when (liveIndex) {
-                        null -> "未读到"
-                        0 -> "索引 0"
-                        else -> "Set $liveIndex"
-                    },
-                    detail = "Global ${snapshot.sdamGlobalIndex ?: "—"}  ·  $hex",
-                    container = MaterialTheme.colorScheme.surfaceVariant,
-                    content = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            BootStateReadout(
+                boot = boot,
+                readback = liveIndex,
+                global = snapshot.sdamGlobalIndex,
+                registerHex = snapshot.reg7151Hex,
+                cdt = snapshot.cdtStatus,
+            )
 
             if (boot.scmiAmbiguousAcrossDriftModels) {
                 Surface(
@@ -529,10 +505,15 @@ private fun StatusHeroCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        InstrumentTag("待重启核对", tone = InstrumentTone.WARNING, icon = R.drawable.ic_restart)
                         Text(
-                            "Set $pendingIndex 待重启核对",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
+                            "下次开机目标 · Set $pendingIndex",
+                            style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        Text(
+                            "已读回目标档，尚未确认本次电压已切换。",
+                            style = MaterialTheme.typography.bodySmall,
                         )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = onReboot, enabled = controlsEnabled) {
@@ -574,82 +555,131 @@ private fun StatusHeroCard(
     }
 }
 
+/** Presentation only: never substitutes a new running index for the firmware model. */
+internal fun BootSetStatus.displayBootLabel(): String = when {
+    firmwareIndex != null -> "固件锁定"
+    scmiAmbiguousAcrossDriftModels -> "SCMI 无法唯一核对"
+    powerRecordSetIndex != null -> "SCMI 已核对"
+    inferredFromScmi -> "SCMI 结合提示推定"
+    scmiInferredIndex != null && runningIndex != null && scmiInferredIndex != runningIndex ->
+        "首次 SDAM 读回与 SCMI 不一致"
+    stockResetToZeroAfterSet1 -> "还原 Set 1 后默认档"
+    runningIndex != null -> "首次 SDAM 读回推定"
+    firstSdamIndex == 0 && previousTargetIndex == null -> "SDAM 初始索引 0"
+    else -> "缺少开机档位证据"
+}
+
 @Composable
-private fun SetReadout(
-    label: String,
-    value: String,
-    detail: String,
-    container: Color,
-    content: Color,
-    modifier: Modifier = Modifier,
+internal fun BootStateReadout(
+    boot: BootSetStatus,
+    readback: Int?,
+    global: Int?,
+    registerHex: String?,
+    cdt: CdtStatus,
 ) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = container,
-        contentColor = content,
-        modifier = modifier,
-    ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(label, style = MaterialTheme.typography.labelMedium)
-            Text(value, style = MaterialTheme.typography.headlineSmall.merge(TabularStyle), fontWeight = FontWeight.Bold)
-            Text(detail, style = MaterialTheme.typography.bodySmall)
+    val scheme = MaterialTheme.colorScheme
+    val evidenceTone = when {
+        boot.firmwareIndex != null -> InstrumentTone.ACCENT
+        boot.powerRecordSetIndex != null -> InstrumentTone.GOOD
+        boot.runningIndex != null && boot.scmiInferredIndex == null && !boot.scmiAmbiguousAcrossDriftModels ->
+            InstrumentTone.NEUTRAL
+        else -> InstrumentTone.WARNING
+    }
+    val readbackValue = when (readback) {
+        null -> "未读到"
+        0 -> "索引 0"
+        else -> "Set $readback"
+    }
+    val hex = registerHex?.uppercase(Locale.US)?.let { "0x$it" } ?: "—"
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "开机档位",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.semantics { heading() },
+            )
+            CdtBadgeChip(cdt)
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(13.dp),
+            color = scheme.primaryContainer,
+            contentColor = scheme.onPrimaryContainer,
+        ) {
+            BoxWithConstraints(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                val stack = maxWidth < 252.dp || LocalDensity.current.fontScale >= 1.3f
+                val value: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("本次开机", style = MaterialTheme.typography.labelMedium)
+                        Text(boot.runningIndex?.let { "Set $it" } ?: "待确认",
+                            style = MaterialTheme.typography.displaySmall.merge(TabularStyle))
+                    }
+                }
+                val evidence: @Composable (Modifier) -> Unit = { modifier ->
+                    InstrumentTag(
+                        boot.displayBootLabel(),
+                        tone = evidenceTone,
+                        icon = when (evidenceTone) {
+                            InstrumentTone.GOOD -> R.drawable.ic_shield_check
+                            InstrumentTone.WARNING -> R.drawable.ic_warning
+                            else -> null
+                        },
+                        modifier = modifier,
+                    )
+                }
+                if (stack) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        value()
+                        evidence(Modifier)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        Box(Modifier.weight(1f)) { value() }
+                        evidence(Modifier.weight(1f, fill = false).padding(bottom = 3.dp))
+                    }
+                }
+            }
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = scheme.surfaceVariant,
+            contentColor = scheme.onSurfaceVariant,
+        ) {
+            FlowRow(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("SDAM 当前读回", style = MaterialTheme.typography.labelMedium)
+                Text(readbackValue, style = MaterialTheme.typography.titleSmall.merge(TabularStyle), color = scheme.onSurface)
+                Text("Global ${global ?: "—"} · $hex", style = MaterialTheme.typography.bodySmall.merge(TabularStyle))
+            }
         }
     }
 }
 
 @Composable
 private fun CdtBadgeChip(cdtStatus: CdtStatus) {
-    val semantic = LocalVoltSetColors.current
-    val (bg, fg, label, iconRes) = when {
-        cdtStatus.key7Enabled -> Quad(
-            semantic.dangerContainer,
-            semantic.onDangerContainer,
-            "CDT Key7 已启用",
-            R.drawable.ic_warning,
-        )
-        cdtStatus.state == CdtState.CORRUPT -> Quad(
-            semantic.dangerContainer,
-            semantic.onDangerContainer,
-            "CDT 异常",
-            R.drawable.ic_warning,
-        )
-        cdtStatus.state == CdtState.EMPTY || cdtStatus.state == CdtState.STOCK -> Quad(
-            semantic.goodContainer,
-            semantic.onGoodContainer,
-            "CDT Key7 未开启",
-            R.drawable.ic_shield_check,
-        )
-        else -> Quad(
-            MaterialTheme.colorScheme.surfaceVariant,
-            MaterialTheme.colorScheme.onSurfaceVariant,
-            "CDT 未知",
-            R.drawable.ic_warning,
-        )
+    val (label, tone, icon) = when {
+        cdtStatus.key7Enabled -> Triple("CDT Key 7 已启用", InstrumentTone.DANGER, R.drawable.ic_warning)
+        cdtStatus.state == CdtState.CORRUPT -> Triple("CDT 异常", InstrumentTone.DANGER, R.drawable.ic_warning)
+        cdtStatus.state == CdtState.EMPTY || cdtStatus.state == CdtState.STOCK ->
+            Triple("CDT Key 7 未开启", InstrumentTone.GOOD, R.drawable.ic_shield_check)
+        else -> Triple("CDT 未知", InstrumentTone.NEUTRAL, R.drawable.ic_warning)
     }
-
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = bg,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Icon(
-                painter = painterResource(iconRes),
-                contentDescription = null,
-                tint = fg,
-                modifier = Modifier.size(14.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = fg,
-            )
-        }
-    }
+    InstrumentTag(label, tone = tone, icon = icon)
 }
 
 @Composable
@@ -980,6 +1010,7 @@ private fun AutoRestoreCard(
 private fun VoltageSetCard(
     profile: VoltageSetProfile,
     bootLabel: String?,
+    bootVerified: Boolean,
     isSdamTarget: Boolean,
     isPending: Boolean,
     measuredPdp0: ClusterVoltageStats?,
@@ -992,7 +1023,7 @@ private fun VoltageSetCard(
     onApply: () -> Unit,
 ) {
     val semantic = LocalVoltSetColors.current
-    val highlighted = bootLabel != null || isSdamTarget
+    val highlighted = bootLabel != null || isPending
     val borderColor = when {
         isPending -> semantic.warnBorder
         highlighted -> MaterialTheme.colorScheme.primary
@@ -1013,21 +1044,29 @@ private fun VoltageSetCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = "Set ${profile.setId}",
                     style = MaterialTheme.typography.titleLarge.merge(TabularStyle),
                     fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
                 )
                 SetTagChip(profile = profile)
                 if (profile.isAggressive) {
-                    StatusMiniChip("激进", semantic.dangerContainer, semantic.onDangerContainer)
+                    InstrumentTag("激进", tone = InstrumentTone.DANGER, icon = R.drawable.ic_warning)
                 }
-                if (bootLabel != null) {
-                    StatusMiniChip(bootLabel, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
-                }
-                if (isSdamTarget) {
-                    StatusMiniChip(if (isPending) "待重启" else "SDAM 读回", semantic.warnContainer, semantic.onWarnContainer)
+            }
+            if (bootLabel != null || isSdamTarget || isPending) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (bootLabel != null) {
+                        InstrumentTag("本次开机 · $bootLabel", tone = if (bootVerified) InstrumentTone.GOOD else InstrumentTone.ACCENT)
+                    }
+                    if (isSdamTarget) InstrumentTag("SDAM 读回")
+                    if (isPending) InstrumentTag("待重启核对", tone = InstrumentTone.WARNING, icon = R.drawable.ic_restart)
                 }
             }
 
@@ -1065,6 +1104,8 @@ private fun VoltageSetCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(onClick = onToggleExpand)
+                        .heightIn(min = 48.dp)
+                        .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
                         .padding(vertical = 6.dp, horizontal = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
@@ -1105,7 +1146,7 @@ private fun VoltageSetCard(
 
             if (!isSdamTarget) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    Button(onClick = onApply, enabled = canApply, shape = RoundedCornerShape(10.dp)) {
+                    OutlinedButton(onClick = onApply, enabled = canApply, shape = RoundedCornerShape(10.dp)) {
                         Text("设为下次开机")
                     }
                 }

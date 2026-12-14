@@ -59,6 +59,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -680,7 +682,7 @@ private enum class TelemetryChartMode(val label: String) {
 }
 
 @Composable
-private fun QptPowerCard(
+internal fun QptPowerCard(
     state: VoltSetUiState,
     rows: List<VoltageDiffRow>,
     isSm8850: Boolean,
@@ -720,40 +722,49 @@ private fun QptPowerCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        text = if (isSm8850) "实时簇电压与功耗" else "硬件实时功耗 (QPT)",
+                        text = if (isSm8850) "簇电压与功耗" else "硬件功耗 (QPT)",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
-                    val subtitle = when {
-                        session != null -> buildString {
-                            if (!state.qptMonitoring) append("监测已停止 · ")
-                            append("已采样 ${session.sampleCount} 次 · ${session.elapsedSec.roundToInt()}s")
-                            bootSetId?.let { append(" · Set $it") }
-                            state.liveTempC?.let { append(String.format(Locale.US, " · %.1f°C", it)) }
-                            if (state.overlayMonitoring) append(" · 悬浮窗开启")
-                        }
-                        liveVoltages != null -> buildString {
-                            append("PMIC 实测电压已就绪")
-                            state.liveTempC?.let { append(String.format(Locale.US, " · %.1f°C", it)) }
-                            append(" · 等待功耗双点采样…")
-                        }
-                        state.qptMonitoring -> "正在连接 PMIC / QPT 实时采样…"
-                        isSm8850 -> "PMIC 只读实时闭环电压 + QPT 硬件功耗 · 仅监测时运行"
-                        else -> "每秒读取硬件能量计数器 · 仅监测时运行"
+                    when {
+                        state.qptError != null && !state.qptMonitoring ->
+                            InstrumentTag("采样中断", tone = InstrumentTone.WARNING, icon = R.drawable.ic_warning)
+                        state.qptError != null ->
+                            InstrumentTag("采样异常", tone = InstrumentTone.WARNING, icon = R.drawable.ic_warning)
+                        state.qptMonitoring -> InstrumentTag("实时采样中", tone = InstrumentTone.ACCENT, icon = R.drawable.ic_bolt)
+                        session != null || records.isNotEmpty() -> InstrumentTag("未监测 · 历史")
+                        else -> InstrumentTag("未监测")
                     }
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
+                val subtitle = when {
+                    session != null -> buildString {
+                        append("本轮采样 ${session.sampleCount} 次 · ${session.elapsedSec.roundToInt()} s")
+                        bootSetId?.let { append(" · 已核对 Set $it") }
+                        state.liveTempC?.let { append(String.format(Locale.US, " · %.1f°C", it)) }
+                        if (state.overlayMonitoring) append(" · 悬浮窗开启")
+                    }
+                    liveVoltages != null -> buildString {
+                        append("PMIC 实测电压已就绪")
+                        state.liveTempC?.let { append(String.format(Locale.US, " · %.1f°C", it)) }
+                        append(" · 等待功耗双点采样…")
+                    }
+                    state.qptMonitoring -> "正在连接 PMIC / QPT 实时采样…"
+                    isSm8850 -> "PMIC 只读闭环电压 + QPT 硬件功耗 · 仅监测时运行"
+                    else -> "每秒读取硬件能量计数器 · 仅监测时运行"
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             Row(
@@ -798,16 +809,18 @@ private fun QptPowerCard(
 
             state.qptError?.let { err ->
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = semantic.warnContainer,
+                    contentColor = semantic.onWarnContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = err,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = semantic.onWarnContainer,
-                        modifier = Modifier.padding(8.dp),
-                    )
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(painterResource(R.drawable.ic_warning), null, Modifier.size(16.dp))
+                        Text(err, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
 
@@ -900,11 +913,25 @@ private fun QptPowerCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = "本轮均值：CPU 合计 ${formatMw(session.avgCpuTotalMw)}" +
-                                "（中核 ${formatMw(session.avgCpuMidMw)} / 大核 ${formatMw(session.avgCpuLargeMw)}）" +
+                            if (state.qptMonitoring) "本轮统计 · 实时累计" else "上轮统计 · 已停止",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        Text(
+                            "CPU 合计均值 ${formatMw(session.avgCpuTotalMw)}",
+                            style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "中核 ${formatMw(session.avgCpuMidMw)} · 大核 ${formatMw(session.avgCpuLargeMw)}" +
                                 " · GPU ${formatMw(session.avgGpuMw)}",
                             style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
-                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            "CPU 双轨有效：${session.completeCpuSamples}/${session.sampleCount} 个区间",
+                            style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         if (session.avgApc0Mv != null || session.avgApc1Mv != null || session.avgGfxMv != null) {
                             val avgVoltParts = buildList {
@@ -923,10 +950,9 @@ private fun QptPowerCard(
                         if (!canSavePower) {
                             Text(state.powerRecordHint, style = MaterialTheme.typography.bodySmall)
                         }
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             TextButton(onClick = onResetSession) {
                                 Text("重置统计")
@@ -950,9 +976,10 @@ private fun QptPowerCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "各档位实测均功耗对比",
+                        text = "已保存 · 各档位均功耗对比",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f).semantics { heading() },
                     )
                     TextButton(onClick = onClearRecords) {
                         Text("清空")
@@ -1378,21 +1405,21 @@ private fun QptRailBox(
                 text = title,
                 style = MaterialTheme.typography.labelSmall,
                 color = if (highlighted) {
-                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    MaterialTheme.colorScheme.onPrimaryContainer
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )
             Text(
-                text = formatMw(powerMw),
+                text = powerMw?.let(::formatMw) ?: "未读到",
                 style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = freqText ?: "--",
+                text = freqText ?: "—",
                 style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
                 color = if (highlighted) {
-                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    MaterialTheme.colorScheme.onPrimaryContainer
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },

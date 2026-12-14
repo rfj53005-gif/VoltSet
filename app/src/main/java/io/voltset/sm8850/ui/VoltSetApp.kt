@@ -3,6 +3,7 @@ package io.voltset.sm8850.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,10 +18,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -28,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -104,93 +108,21 @@ internal fun VoltSetApp(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            Column {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                text = "VoltSet",
-                                fontWeight = FontWeight.Bold,
-                            )
-                            val snap = state.snapshot
-                            val subtitle = if (showingGpu) "Adreno GPU 调参" else state.busyAction ?: when {
-                                state.loading -> "正在检测设备状态…"
-                                snap != null -> "${snap.socModel} · ${snap.deviceModel}"
-                                else -> "SM8850 OEM 调压"
-                            }
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    },
-                    actions = {
-                        IconButton(
-                            onClick = if (showingGpu) gpuModel::refresh else onRefresh,
-                            enabled = if (showingGpu) !gpuState.busy && !gpuState.stressRunning else !state.busy && !state.cpuStressRunning,
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_refresh),
-                                contentDescription = "刷新状态",
-                            )
-                        }
-                    },
-                )
-                if (if (showingGpu) gpuState.busy else state.busy) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
+            val snap = state.snapshot
+            val subtitle = if (showingGpu) "Adreno GPU 调参" else state.busyAction ?: when {
+                state.loading -> "正在检测设备状态…"
+                snap != null -> "${snap.socModel} · ${snap.deviceModel}"
+                else -> "SM8850 OEM 调压"
             }
+            VoltSetTopBar(
+                subtitle = subtitle,
+                busy = if (showingGpu) gpuState.busy else state.busy,
+                refreshEnabled = if (showingGpu) !gpuState.busy && !gpuState.stressRunning else !state.busy && !state.cpuStressRunning,
+                onRefresh = if (showingGpu) gpuModel::refresh else onRefresh,
+            )
         },
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = state.selectedTab == VoltSetTab.SETS,
-                    onClick = { onSelectTab(VoltSetTab.SETS) },
-                    icon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_tune),
-                            contentDescription = null,
-                        )
-                    },
-                    label = { Text("调压档位") },
-                )
-                NavigationBarItem(
-                    selected = state.selectedTab == VoltSetTab.VOLTAGE,
-                    onClick = { onSelectTab(VoltSetTab.VOLTAGE) },
-                    icon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_bolt),
-                            contentDescription = null,
-                        )
-                    },
-                    label = { Text("SCMI 电压") },
-                )
-                NavigationBarItem(
-                    selected = showingGpu,
-                    onClick = { onSelectTab(VoltSetTab.GPU) },
-                    icon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_gpu),
-                            contentDescription = null,
-                        )
-                    },
-                    label = { Text("GPU") },
-                )
-                NavigationBarItem(
-                    selected = state.selectedTab == VoltSetTab.COMPAT,
-                    onClick = { onSelectTab(VoltSetTab.COMPAT) },
-                    icon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_shield_check),
-                            contentDescription = null,
-                        )
-                    },
-                    label = { Text("设备检测") },
-                )
-            }
+            VoltSetNavigation(state.selectedTab, onSelectTab)
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { innerPadding ->
@@ -333,14 +265,94 @@ internal fun VoltSetApp(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun VoltSetTopBar(
+    subtitle: String,
+    busy: Boolean,
+    refreshEnabled: Boolean,
+    onRefresh: () -> Unit,
+) {
+    Column {
+        TopAppBar(
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
+            title = {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.ic_voltset),
+                        contentDescription = null,
+                        modifier = Modifier.size(36.dp),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text("VoltSet", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            },
+            actions = {
+                IconButton(onClick = onRefresh, enabled = refreshEnabled) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_refresh),
+                        contentDescription = "刷新状态",
+                    )
+                }
+            },
+        )
+        if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        else HorizontalDivider(color = LocalVoltSetColors.current.subtleBorder)
+    }
+}
+
+private val TabLabels = listOf(
+    Triple(VoltSetTab.SETS, R.drawable.ic_tune, "调压档位"),
+    Triple(VoltSetTab.VOLTAGE, R.drawable.ic_bolt, "SCMI 电压"),
+    Triple(VoltSetTab.GPU, R.drawable.ic_gpu, "GPU"),
+    Triple(VoltSetTab.COMPAT, R.drawable.ic_shield_check, "设备检测"),
+)
+
+@Composable
+internal fun VoltSetNavigation(selected: VoltSetTab, onSelectTab: (VoltSetTab) -> Unit) {
+    Column {
+        HorizontalDivider(color = LocalVoltSetColors.current.subtleBorder)
+        NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
+            for ((tab, icon, label) in TabLabels) {
+                NavigationBarItem(
+                    selected = selected == tab,
+                    onClick = { onSelectTab(tab) },
+                    icon = { Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(22.dp)) },
+                    label = { Text(label) },
+                    colors = NavigationBarItemDefaults.colors(
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                    ),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun SnapshotErrorBanner(error: String, onRetry: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.errorContainer) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Icon(painterResource(R.drawable.ic_warning), contentDescription = null, modifier = Modifier.size(20.dp))
             Column(Modifier.weight(1f)) {
                 Text("显示上次读数 · 刷新后可操作", style = MaterialTheme.typography.titleSmall)
                 Text(error, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
