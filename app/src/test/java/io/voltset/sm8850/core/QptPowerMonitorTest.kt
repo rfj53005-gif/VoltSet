@@ -72,11 +72,13 @@ class QptPowerMonitorTest {
     @Test
     fun summarizeSessionComputesDurationWeightedAverageAndRecordsRoundTrip() {
         val intervals = listOf(
-            QptInstantPower(cpuMidMw = 400.0, cpuLargeMw = 600.0, gpuMw = 200.0, nspMw = 0.0, dtMs = 1000L),
+            QptInstantPower(cpuMidMw = 400.0, cpuLargeMw = 600.0, gpuMw = 200.0, nspMw = 0.0, dtMs = 500L),
+            QptInstantPower(cpuMidMw = 400.0, cpuLargeMw = 600.0, gpuMw = 200.0, nspMw = 0.0, dtMs = 500L),
+
             QptInstantPower(cpuMidMw = 700.0, cpuLargeMw = 900.0, gpuMw = 400.0, nspMw = 0.0, dtMs = 2000L),
         )
         val stats = QptPowerParser.summarizeSession(intervals)!!
-        assertEquals(2, stats.sampleCount)
+        assertEquals(3, stats.sampleCount)
         assertEquals(3.0, stats.elapsedSec, 0.001)
         assertEquals(600.0, stats.avgCpuMidMw!!, 0.01)
         assertEquals(800.0, stats.avgCpuLargeMw!!, 0.01)
@@ -93,6 +95,35 @@ class QptPowerMonitorTest {
         assertTrue(restored.containsKey(6))
         assertEquals(1400, restored[1]!!.avgCpuTotalMw)
         assertEquals(1260, restored[6]!!.avgCpuTotalMw)
+    }
+
+    @Test
+    fun savedCpuPowerUsesThreeCompletePairedIntervalsOnly() {
+        val a = QptInstantPower(1000.0, 2000.0, 100.0, null, 1000L, 1_200_000)
+        val b = a.copy(cpuLargeMw = null, cpu0FreqKhz = 2_400_000)
+        val c = a.copy(cpuMidMw = null, cpuLargeMw = 100.0)
+        assertNull(b.cpuTotalMw)
+        val tracker = QptSessionTracker(maxSamples = 5)
+        tracker.add(a)
+        tracker.add(b)
+        val partial = tracker.add(b)
+        assertEquals(3, partial.sampleCount)
+        assertEquals(1, partial.completeCpuSamples)
+        assertEquals(3000.0, checkNotNull(partial.avgCpuTotalMw), 0.001)
+        assertNull(QptPowerParser.buildSavedRecord(1, partial, 0L))
+        assertNull(QptPowerParser.summarizeSession(listOf(b, c))?.avgCpuMidMw)
+        assertNull(QptPowerParser.buildSavedRecord(1, tracker.add(a), 0L))
+        val stats = tracker.add(a.copy(dtMs = 2000L, cpuMidMw = 400.0, cpuLargeMw = 0.0))
+        val saved = checkNotNull(QptPowerParser.buildSavedRecord(1, stats, 0L))
+        assertEquals(3, saved.sampleCount)
+        assertEquals(4, saved.elapsedSec)
+        assertEquals(700, saved.avgCpuMidMw)
+        assertEquals(1000, saved.avgCpuLargeMw)
+        assertEquals(1700, saved.avgCpuTotalMw)
+        assertEquals(1200, saved.avgCpu0Mhz)
+        assertNull(QptPowerParser.buildSavedRecord(1, tracker.add(c), 0L))
+        tracker.clear()
+        assertEquals(0, tracker.add(c).completeCpuSamples)
     }
 
     @Test
@@ -139,7 +170,8 @@ class QptPowerMonitorTest {
 
         val stats = QptPowerParser.summarizeSession(
             listOf(
-                delta,
+                delta.copy(dtMs = 500L),
+                delta.copy(dtMs = 500L),
                 QptInstantPower(
                     cpuMidMw = 600.0,
                     cpuLargeMw = 800.0,
@@ -203,6 +235,8 @@ class QptPowerMonitorTest {
             val refAll = QptPowerParser.summarizeSession(stream.subList(0, idx + 1))!!
 
             assertEquals(ref.sampleCount, inc.sampleCount)
+            assertEquals(window.count { it.hasCpuPair }, inc.completeCpuSamples)
+            assertEquals(window.filter { it.hasCpuPair }.sumOf { it.dtMs } / 1000.0, inc.completeCpuSec, 1e-6)
             assertEquals(ref.elapsedSec, inc.elapsedSec, 1e-6)
             assertNullableEquals(ref.avgCpuMidMw, inc.avgCpuMidMw)
             assertNullableEquals(ref.avgCpuLargeMw, inc.avgCpuLargeMw)
@@ -266,6 +300,10 @@ class QptPowerMonitorTest {
         assertEquals(500, stats.avgApc0Mv)
         assertEquals(584, stats.avgApc1Mv)
         assertEquals(464, stats.avgGfxMv)
+        val noEnergy = checkNotNull(QptPowerParser.computeDelta(frame3, voltOnly))
+        assertNull(noEnergy.socTotalMw)
+        repeat(3) { tracker.add(noEnergy) }
+        assertFalse(tracker.isFrozen)
 
         val rows = listOf(
             VoltageDiffRow(0, 1324800L, 528, 556, -28, null),
@@ -312,8 +350,10 @@ class QptPowerMonitorTest {
         assertFalse(perCore[3].online)
         assertNull(perCore[3].activeMv)
         assertEquals(552, perCore[3].setMv)
-        // CPU 4 missing from coreStatuses defaults to online on domain 0
-        assertEquals(552, perCore[4].activeMv)
+        // A shared rail is not evidence that a particular unreported core is online.
+        assertEquals("未读到", perCore[4].loadLabel())
+        assertFalse(perCore[4].onlineReported)
+        assertNull(perCore[4].activeMv)
         assertEquals(552, perCore[5].activeMv)
         assertEquals(100, perCore[5].loadPct)
         // CPU 6 active on APC1 (616 mV), CPU 7 offline
@@ -327,7 +367,7 @@ class QptPowerMonitorTest {
         // Power-collapsed APC1 yields activeMv=null across online CPU 6..7 while keeping setMv
         val collapsed = QptPowerParser.buildPerCoreVoltages(
             voltages = LiveRailVoltages(apc0 = RailVoltage(484, 484), apc1 = RailVoltage(0, 516)),
-            coreStatuses = listOf(CpuCoreStatus(6, true, 0), CpuCoreStatus(7, true, 0)),
+            coreStatuses = listOf(CpuCoreStatus(0, true), CpuCoreStatus(6, true, 0), CpuCoreStatus(7, true, 0)),
             cpu0FreqKhz = 691200,
             cpu1FreqKhz = 883200,
         )

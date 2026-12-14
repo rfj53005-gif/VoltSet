@@ -733,6 +733,7 @@ private fun QptPowerCard(
                     )
                     val subtitle = when {
                         session != null -> buildString {
+                            if (!state.qptMonitoring) append("监测已停止 · ")
                             append("已采样 ${session.sampleCount} 次 · ${session.elapsedSec.roundToInt()}s")
                             bootSetId?.let { append(" · Set $it") }
                             state.liveTempC?.let { append(String.format(Locale.US, " · %.1f°C", it)) }
@@ -810,9 +811,9 @@ private fun QptPowerCard(
                 }
             }
 
-            if (liveVoltages != null) {
+            if (state.qptMonitoring && (liveVoltages != null || isSm8850)) {
                 LiveVoltageSection(
-                    voltages = liveVoltages,
+                    voltages = liveVoltages ?: LiveRailVoltages(),
                     coreStatuses = state.liveCoreStatuses,
                     cpu0FreqKhz = state.liveCpu0FreqKhz,
                     cpu1FreqKhz = state.liveCpu1FreqKhz,
@@ -821,8 +822,8 @@ private fun QptPowerCard(
                 )
             }
 
-            if (instant != null || state.qptMonitoring) {
-                if (liveVoltages != null) {
+            if (state.qptMonitoring) {
+                if (liveVoltages != null || isSm8850) {
                     Text(
                         text = "硬件实时功耗 (QPT)",
                         style = MaterialTheme.typography.labelMedium,
@@ -1469,9 +1470,10 @@ private fun SavedPowerRecordRow(
 
 @Composable
 private fun QptSparkline(history: List<QptInstantPower>) {
-    val cpuValues = history.map { it.cpuTotalMw ?: 0.0 }
-    val gpuValues = history.map { it.gpuMw ?: 0.0 }
-    val peakMw = maxOf(cpuValues.maxOrNull() ?: 0.0, gpuValues.maxOrNull() ?: 0.0, 100.0)
+    val cpuValues = history.map { it.cpuTotalMw }
+    val gpuValues = history.map { it.gpuMw }
+    val peakMw = (cpuValues + gpuValues).filterNotNull().maxOrNull() ?: return
+    val scaleMw = peakMw.coerceAtLeast(100.0)
     val cpuColor = MaterialTheme.colorScheme.primary
     val gpuColor = MaterialTheme.colorScheme.secondary
     val gridColor = LocalVoltSetColors.current.subtleBorder
@@ -1500,14 +1502,15 @@ private fun QptSparkline(history: List<QptInstantPower>) {
                 .padding(horizontal = 6.dp, vertical = 6.dp),
         ) {
             drawLine(gridColor, Offset(0f, size.height * 0.5f), Offset(size.width, size.height * 0.5f), 1.dp.toPx())
-            fun plot(values: List<Double>, color: Color) {
+            fun plot(values: List<Double?>, color: Color) {
                 if (values.size < 2) return
                 val step = size.width / (values.size - 1).coerceAtLeast(1)
                 val path = Path()
                 values.forEachIndexed { i, v ->
+                    if (v == null) return@forEachIndexed
                     val x = i * step
-                    val y = size.height - (v / peakMw).toFloat().coerceIn(0f, 1f) * size.height
-                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                    val y = size.height - (v / scaleMw).toFloat().coerceIn(0f, 1f) * size.height
+                    if (i == 0 || values[i - 1] == null) path.moveTo(x, y) else path.lineTo(x, y)
                 }
                 drawPath(path, color = color, style = Stroke(width = 2.dp.toPx()))
             }

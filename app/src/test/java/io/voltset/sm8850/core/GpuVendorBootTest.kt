@@ -1,5 +1,8 @@
 package io.voltset.sm8850.core
 
+import io.voltset.sm8850.GpuFactoryReference
+import io.voltset.sm8850.baselineTables
+import io.voltset.sm8850.matchLegacyGpuTables
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -34,6 +37,30 @@ class GpuVendorBootTest {
         } finally {
             file.delete()
         }
+    }
+
+    @Test
+    fun localBaselinesPreserveBothTablesAndRejectAmbiguousOldFiles() {
+        val generic = checkNotNull(GpuFactoryReference.voltageForSoc("SM8850", null))
+        for (speed in listOf(null, 221)) {
+            val image = vendorBoot(tree(1_100_000_000, speedBin = { speed })).read(0)
+            val tables = image.baselineTables()
+            assertEquals(2, tables.size)
+            val local = generic.copy(voltages = emptyMap(), localTables = tables)
+            assertEquals(188L, local.levelsForTable(image.bins[0])[700_000_000L])
+            assertEquals(184L, local.levelsForTable(image.bins[1])[700_000_000L])
+            assertEquals(emptyMap<Long, Long>(), local.levelsForTable(image.bins[0].copy(speedBin = 999)))
+            val ambiguous = matchLegacyGpuTables(
+                image.bins, mapOf((speed?.toString() ?: "default") to mapOf(700_000_000L to 184L)),
+            )
+            assertEquals(0, ambiguous.size)
+        }
+        val image = vendorBoot(tree(1_100_000_000)).read(0)
+        val exact = mapOf(700_000_000L to 188L)
+        val legacy = matchLegacyGpuTables(image.bins, mapOf("221" to exact, "default" to exact))
+        val local = generic.copy(voltages = emptyMap(), localTables = legacy)
+        assertEquals(exact, local.levelsForTable(image.bins[0]))
+        assertEquals(emptyMap<Long, Long>(), local.levelsForTable(image.bins[1]))
     }
 
     @Test
@@ -262,7 +289,11 @@ class GpuVendorBootTest {
         return Fixture(image, dtbOffset, region.size)
     }
 
-    private fun tree(topFrequency: Int, acd: Map<Pair<Int, Int>, Int> = emptyMap()): ByteArray {
+    private fun tree(
+        topFrequency: Int,
+        acd: Map<Pair<Int, Int>, Int> = emptyMap(),
+        speedBin: (Int) -> Int? = { 221 + it },
+    ): ByteArray {
         val structure = ByteArrayOutputStream()
         val strings = ByteArrayOutputStream()
         val offsets = mutableMapOf<String, Int>()
@@ -290,7 +321,7 @@ class GpuVendorBootTest {
                     node("qcom,gpu-pwrlevel-bins") {
                         for (bin in 0..1) {
                             node("qcom,gpu-pwrlevels-$bin") {
-                                cell("qcom,speed-bin", 221 + bin)
+                                speedBin(bin)?.let { cell("qcom,speed-bin", it) }
                                 cell("qcom,initial-pwrlevel", 1)
                                 val rates = if (bin == 0) listOf(topFrequency, 700_000_000)
                                 else listOf(1_075_000_000, 700_000_000, 500_000_000)

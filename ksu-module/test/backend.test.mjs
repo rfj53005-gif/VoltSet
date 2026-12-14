@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -313,6 +313,57 @@ test('PDP reads keep bytes beyond 1 MiB and cap the raw fallback at 4 MiB', (t) 
   assert.equal(values.PDP_CDB_SHA256, f.fingerprint());
 });
 
+test('native QPT keeps SM8850 policy identities and distinguishes unknown cores from offline', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const f = fixture(t);
+  const helper = f.at('/bin/vsetqpt');
+  const build = spawnSync('cc', [
+    '-O2', '-Wall', '-Wextra', '-Werror', '-DSYSFS_ROOT="' + f.at('/sys') + '"',
+    '-DPROC_STAT="' + f.at('/proc/stat') + '"', '-DPROC_MOUNTS="' + f.at('/proc/mounts') + '"',
+    '-o', helper, 'vsetqpt.c',
+  ], { encoding: 'utf8', cwd: new URL('../../native/qpt/', import.meta.url) });
+  if (build.error?.code === 'ENOENT') return t.skip('native fixture requires a host C compiler');
+  assert.ifError(build.error);
+  assert.equal(build.status, 0, build.stderr);
+  const frame = () => new Promise((resolve, reject) => {
+    const proc = execFile(helper, [f.at('/sample.lock')], {
+      env: { VOLTSET_PMIC_VOLT: '0' }, timeout: 3000,
+    }, (err, stdout) => err ? reject(err) : resolve(stdout.trim()));
+    proc.stdout.once('data', () => proc.stdin.end());
+  });
+  const cpu = '/sys/devices/system/cpu';
+  const policy = cpu + '/cpufreq/policy';
+  f.write('/sys/devices/soc0/machine', 'SM8850');
+  f.write('/sys/class/powercap/qpt:0:0/name', 'cpu-m');
+  f.write('/sys/class/powercap/qpt:0:0/energy_uj', '500');
+  f.write(policy + '6/scaling_cur_freq', '3222000');
+  f.write('/proc/stat', 'cpu6 10 20 30 40 50 60 70 80\n');
+  const single = await frame();
+  assert.match(single, /FREQ_CPU0_KHZ=0\tFREQ_CPU1_KHZ=3222000/);
+  assert.ok(single.endsWith('CPU_CORES=?,?,?,?,?,?,on,?'));
+  assert.deepEqual(C.parseQptStreamFrame(single).coreStatuses, [{ coreId: 6, online: true, loadPct: null }]);
+
+  f.write(cpu + '/cpu1/online', '0');
+  f.write(cpu + '/cpu2/online', '1');
+  f.write(cpu + '/online', '0-2,invalid');
+  const fallback = await frame();
+  assert.ok(fallback.endsWith('CPU_CORES=?,off,on,?,?,?,on,?'));
+
+  f.write(cpu + '/online', '0-2,4-5,7');
+  f.write(policy + '6/related_cpus', '6 7');
+  f.write(policy + '6/scaling_max_freq', '3300000');
+  f.write(policy + '0/scaling_cur_freq', '1400000');
+  f.write(policy + '0/scaling_max_freq', '3900000');
+  f.write(policy + '0/related_cpus', '0-5');
+  const both = await frame();
+  assert.match(both, /FREQ_CPU0_KHZ=1400000\tFREQ_CPU1_KHZ=3222000/);
+  assert.ok(both.endsWith('CPU_CORES=on,on,on,off,on,on,off,on'));
+
+  f.write(policy + '0/related_cpus', '0 6');
+  assert.match(await frame(), /FREQ_CPU0_KHZ=0\tFREQ_CPU1_KHZ=3222000/);
+});
+
 test('QPT maps mid and large frequency values to discovered policies', (t) => {
   const f = fixture(t);
   for (const [policy, max, freq] of [[2, 1500000, 600000], [8, 2700000, 1500000], [14, 3800000, 2500000]]) {
@@ -523,6 +574,39 @@ test('WebUI uses one spawn and updates QPT readings without replacing the contro
   assert.equal(calls[2], "rm -f '" + lease + "'");
 });
 
+test('WebUI updates clocks on counter reset and retains only statistics after stop', async () => {
+  const { window, page, nodes } = webUiPage();
+  let child;
+  window.ksu = {
+    exec(command, _options, cb) {
+      window[cb](0, command.includes('mktemp') ? DATA + '/qpt-web.ABC12345' : '', '');
+    },
+    spawn(_command, _args, _options, cb) { child = window[cb]; },
+  };
+  const active = page.startQptMonitor();
+  await new Promise((resolve) => setImmediate(resolve));
+  try {
+    child.stdout.emit('data', 'QPT_SAMPLE_NS=1000000000\tQPT_RAIL=cpu-m:10\tQPT_RAIL=cpu-l:20');
+    child.stdout.emit('data', 'QPT_SAMPLE_NS=2000000000\tQPT_RAIL=cpu-m:1000010\tQPT_RAIL=cpu-l:2000020\tFREQ_CPU0_KHZ=2000000\tTEMP_CPU_MC=42000');
+    assert.equal(nodes.get('qptCpuPower').textContent, '3000 mW');
+    assert.equal(nodes.get('qptMidFreq').textContent, '2000 MHz');
+    child.stdout.emit('data', 'QPT_SAMPLE_NS=3000000000\tQPT_RAIL=cpu-m:0\tFREQ_CPU0_KHZ=900000');
+    assert.equal(nodes.get('qptCpuPower').textContent, '-- mW');
+    assert.equal(nodes.get('qptMidFreq').textContent, '900 MHz');
+    assert.doesNotMatch(nodes.get('qptSubtitle').textContent, /42.0°C/);
+    assert.equal(page.state.qptSession.completeCpuSamples, 1);
+  } finally {
+    page.stopQptMonitor();
+    child?.emit('exit', 0);
+    await active;
+  }
+  assert.equal(page.state.qptLastSample, null);
+  assert.equal(page.state.qptInstant, null);
+  assert.equal(nodes.get('qptReadings').hidden, true);
+  assert.equal(nodes.get('qptStats').hidden, false);
+  assert.match(nodes.get('qptSubtitle').textContent, /监测已停止/);
+});
+
 test('stopping while an older WebUI host is enabling QPT restores the previous switch state', async () => {
   const { window, page } = webUiPage();
   let enableFinished;
@@ -613,15 +697,15 @@ test('backend gpu_info emits dtbo_present and power_sample emits TEMP_CPU_MC', (
   assert.match(sample.stdout, /TEMP_CPU_MC=42500/);
 });
 
-test('WebUI renders SVG sparkline points and exposes revertBootSetBtn on pending reboot', async () => {
+test('WebUI renders SVG sparkline gaps and exposes revertBootSetBtn on pending reboot', async () => {
   const attrs = { cpu: null, gpu: null };
   const makeNode = (id) => ({
     textContent: '',
     hidden: false,
     classList: { toggle() {} },
     setAttribute(k, v) {
-      if (id === 'qptCpuPath' && k === 'points') attrs.cpu = v;
-      if (id === 'qptGpuPath' && k === 'points') attrs.gpu = v;
+      if (id === 'qptCpuPath' && k === 'd') attrs.cpu = v;
+      if (id === 'qptGpuPath' && k === 'd') attrs.gpu = v;
     },
   });
   const nodes = new Map([['refreshBtn', makeNode('refreshBtn')], ['modalBackdrop', makeNode('modalBackdrop')]]);
@@ -650,6 +734,10 @@ test('WebUI renders SVG sparkline points and exposes revertBootSetBtn on pending
   assert.match(nodes.get('qptSparklinePeak').textContent, /1000 mW/);
   assert.ok(attrs.cpu && attrs.cpu.includes(' '));
   assert.ok(attrs.gpu && attrs.gpu.includes(' '));
+  page.state.qptIntervals.splice(1, 0, { cpuTotalMw: null, gpuMw: 150 });
+  page.updateQptDisplay();
+  assert.match(attrs.cpu, /^M[^L]*M/);
+  assert.match(attrs.gpu, /^M.*L.*L/);
 
   // Pending reboot banner renders revertBootSetBtn and targets running bootCpussIndex (3).
   page.state.tab = 'sets';

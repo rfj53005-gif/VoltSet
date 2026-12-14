@@ -30,8 +30,13 @@
 #define SOC_MACHINE SYSFS_ROOT "/devices/soc0/machine"
 #define SYSFS_CPU_ONLINE SYSFS_ROOT "/devices/system/cpu/online"
 #define SYSFS_CPU_DIR SYSFS_ROOT "/devices/system/cpu"
+#ifndef PROC_STAT
 #define PROC_STAT "/proc/stat"
+#endif
 #define MAX_CPU_CORES 8
+#define ALL_CORES ((1U << MAX_CPU_CORES) - 1)
+#define SM8850_MID_CORES 0x3fU
+#define SM8850_LARGE_CORES 0xc0U
 #define MAX_THERMAL_ZONES 16
 #define SECOND_NS UINT64_C(1000000000)
 #define LEASE_NS (15 * SECOND_NS)
@@ -204,6 +209,69 @@ static unsigned long parse_policy_num(const char *policy_path) {
     return strtoul(p + 6, NULL, 10);
 }
 
+static bool starts_with_ci(const char *str, const char *prefix) {
+    while (*prefix) {
+        if (!*str || tolower((unsigned char)*str) != tolower((unsigned char)*prefix)) return false;
+        ++str;
+        ++prefix;
+    }
+    return true;
+}
+
+static bool is_sm8850_machine(void) {
+    char machine[64];
+    if (!read_text(SOC_MACHINE, machine, sizeof(machine))) return false;
+    return starts_with_ci(machine, "canoe") || starts_with_ci(machine, "kaanapali") ||
+           starts_with_ci(machine, "sm8850");
+}
+
+/* Kernel cpulists can use ranges (online) or space-separated IDs (related_cpus).
+ * Never use a partial parse to turn a missing bit into an explicit offline state. */
+static bool parse_cpu_list(const char *p, uint32_t *mask) {
+    uint32_t parsed = 0;
+    while (isspace((unsigned char)*p)) ++p;
+    while (*p) {
+        if (!isdigit((unsigned char)*p)) return false;
+        char *end;
+        unsigned long start = strtoul(p, &end, 10);
+        unsigned long stop = start;
+        if (*end == '-') {
+            p = end + 1;
+            if (!isdigit((unsigned char)*p)) return false;
+            stop = strtoul(p, &end, 10);
+        }
+        if (stop < start || stop >= MAX_CPU_CORES) return false;
+        for (unsigned long c = start; c <= stop; ++c) parsed |= 1U << c;
+        p = end;
+        while (isspace((unsigned char)*p)) ++p;
+        if (*p == ',') {
+            ++p;
+            while (isspace((unsigned char)*p)) ++p;
+            if (!*p) return false;
+        } else if (*p && p == end) return false;
+    }
+    if (!parsed) return false;
+    *mask = parsed;
+    return true;
+}
+
+static int policy_cluster(const char *path, unsigned long number) {
+    const char *attrs[] = { "related_cpus", "affected_cpus" };
+    for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); ++i) {
+        char attr[PATH_MAX], text[128];
+        int len = snprintf(attr, sizeof(attr), "%s/%s", path, attrs[i]);
+        if (len <= 0 || (size_t)len >= sizeof(attr) || !read_text(attr, text, sizeof(text)) || !*text)
+            continue;
+        uint32_t mask;
+        if (!parse_cpu_list(text, &mask)) return -1;
+        if (!(mask & ~SM8850_MID_CORES)) return 0;
+        if (!(mask & ~SM8850_LARGE_CORES)) return 1;
+        return -1;
+    }
+    /* Offline clusters can reject attribute reads. Only trust known policy IDs. */
+    return number == 0 ? 0 : number == 6 ? 1 : -1;
+}
+
 static void pick_cpu_policies(const glob_t *policies, const char **mid, const char **large) {
     struct {
         const char *path;
@@ -229,6 +297,24 @@ static void pick_cpu_policies(const glob_t *policies, const char **mid, const ch
 
     if (n == 0) return;
 
+    /* SM8850 has CPU0-5 on APC0 and CPU6-7 on APC1. Never sort these by
+     * transient frequency caps, or infer an unreadable peer's identity by order. */
+    uint64_t soc_id;
+    if (n == 1 || is_sm8850_machine() ||
+        (read_number(SYSFS_ROOT "/devices/soc0/soc_id", &soc_id) && soc_id == 660)) {
+        const char *matched[2] = { NULL, NULL };
+        unsigned int counts[2] = {0};
+        for (size_t i = 0; i < n; ++i) {
+            int cluster = policy_cluster(items[i].path, items[i].num);
+            if (cluster < 0) continue;
+            matched[cluster] = items[i].path;
+            ++counts[cluster];
+        }
+        *mid = counts[0] == 1 ? matched[0] : NULL;
+        *large = counts[1] == 1 ? matched[1] : NULL;
+        return;
+    }
+
     /* Sort ascending by policy number (policy0 < policy6 ...). */
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = i + 1; j < n; ++j) {
@@ -238,11 +324,6 @@ static void pick_cpu_policies(const glob_t *policies, const char **mid, const ch
                 items[j] = tmp;
             }
         }
-    }
-
-    if (n == 1) {
-        *mid = items[0].path;
-        return;
     }
 
     /* If every policy reported a max frequency, pick the two highest-max policies. */
@@ -276,15 +357,6 @@ static void pick_cpu_policies(const glob_t *policies, const char **mid, const ch
      */
     *mid = items[n - 2].path;
     *large = items[n - 1].path;
-}
-
-static bool starts_with_ci(const char *str, const char *prefix) {
-    while (*prefix) {
-        if (!*str || tolower((unsigned char)*str) != tolower((unsigned char)*prefix)) return false;
-        ++str;
-        ++prefix;
-    }
-    return true;
 }
 
 static bool write_text(const char *path, const char *text) {
@@ -339,10 +411,7 @@ static bool pmic_should_probe(void) {
         if (strcmp(env, "0") == 0) return false;
         if (strcmp(env, "1") == 0) return true;
     }
-    char machine[64];
-    if (!read_text(SOC_MACHINE, machine, sizeof(machine))) return false;
-    return starts_with_ci(machine, "canoe") || starts_with_ci(machine, "kaanapali") ||
-           starts_with_ci(machine, "sm8850");
+    return is_sm8850_machine();
 }
 
 static bool debugfs_has_pmic_regmaps(const char *root) {
@@ -478,49 +547,28 @@ static void pmic_cleanup(const struct pmic_context *ctx) {
     }
 }
 
-static uint32_t read_online_cpu_mask(void) {
-    char buf[128];
-    if (read_text(SYSFS_CPU_ONLINE, buf, sizeof(buf))) {
-        uint32_t mask = 0;
-        bool parsed_any = false;
-        const char *p = buf;
-        while (*p) {
-            while (*p == ',' || isspace((unsigned char)*p)) ++p;
-            if (!*p) break;
-            if (!isdigit((unsigned char)*p)) break;
-            char *end = NULL;
-            unsigned long start = strtoul(p, &end, 10);
-            unsigned long stop = start;
-            if (*end == '-') {
-                p = end + 1;
-                if (!isdigit((unsigned char)*p)) break;
-                stop = strtoul(p, &end, 10);
-            }
-            if (stop < start) stop = start;
-            for (unsigned long c = start; c <= stop && c < MAX_CPU_CORES; ++c) {
-                mask |= (1U << (unsigned int)c);
-            }
-            parsed_any = true;
-            p = end;
-        }
-        if (parsed_any) return mask;
-    }
+struct cpu_states {
+    uint32_t known;
+    uint32_t online;
+};
 
-    uint32_t fallback_mask = 0;
+static struct cpu_states read_online_cpus(void) {
+    char buf[128];
+    struct cpu_states states = {0};
+    if (read_text(SYSFS_CPU_ONLINE, buf, sizeof(buf)) && parse_cpu_list(buf, &states.online)) {
+        states.known = ALL_CORES;
+        return states;
+    }
     for (unsigned int c = 0; c < MAX_CPU_CORES; ++c) {
         char path[PATH_MAX];
-        uint64_t val = 0;
+        uint64_t val;
         snprintf(path, sizeof(path), "%s/cpu%u/online", SYSFS_CPU_DIR, c);
-        if (read_number(path, &val)) {
-            if (val != 0) fallback_mask |= (1U << c);
-        } else {
-            snprintf(path, sizeof(path), "%s/cpu%u", SYSFS_CPU_DIR, c);
-            if (access(path, F_OK) == 0 && c == 0) {
-                fallback_mask |= (1U << c);
-            }
+        if (read_number(path, &val) && val <= 1) {
+            states.known |= 1U << c;
+            if (val) states.online |= 1U << c;
         }
     }
-    return fallback_mask;
+    return states;
 }
 
 static void read_proc_stat_cores(struct cpu_core_jiffies out[MAX_CPU_CORES]) {
@@ -649,14 +697,19 @@ static bool emit_sample(const struct rail *rails, size_t count, const char *mid,
         }
     }
 
-    uint32_t online_mask = read_online_cpu_mask();
+    struct cpu_states cpus = read_online_cpus();
     struct cpu_core_jiffies curr_cores[MAX_CPU_CORES];
     read_proc_stat_cores(curr_cores);
     printf("\tCPU_CORES=");
     for (unsigned int c = 0; c < MAX_CPU_CORES; ++c) {
         if (c > 0) putchar(',');
-        if ((online_mask & (1U << c)) == 0) {
+        /* A /proc/stat entry is evidence of an online core only when sysfs is
+         * unavailable. A missing entry alone is not evidence of an offline core. */
+        if ((cpus.known & (1U << c)) && !(cpus.online & (1U << c))) {
             printf("off");
+            curr_cores[c].valid = false;
+        } else if (!(cpus.known & (1U << c)) && !curr_cores[c].valid) {
+            printf("?");
         } else if (prev_cores[c].valid && curr_cores[c].valid &&
                    curr_cores[c].total > prev_cores[c].total &&
                    curr_cores[c].busy >= prev_cores[c].busy) {
