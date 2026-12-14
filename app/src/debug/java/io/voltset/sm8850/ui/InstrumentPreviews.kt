@@ -102,7 +102,7 @@ private fun SetsPreview(dark: Boolean) {
 @Composable
 private fun SetsLightPreview() = SetsPreview(dark = false)
 
-@Preview(name = "Sets · dark · larger text", locale = "zh-rCN", widthDp = 360, heightDp = 800, fontScale = 1.3f)
+@Preview(name = "Sets · dark · compact + larger text", locale = "zh-rCN", widthDp = 320, heightDp = 800, fontScale = 1.3f)
 @Composable
 private fun SetsDarkPreview() = SetsPreview(dark = true)
 
@@ -153,6 +153,6 @@ private fun MonitorPreview(live: Boolean, dark: Boolean) {
 @Composable
 private fun LiveMonitorPreview() = MonitorPreview(live = true, dark = true)
 
-@Preview(name = "Monitor · stopped", locale = "zh-rCN", widthDp = 360, heightDp = 800, fontScale = 1.3f)
+@Preview(name = "Monitor · stopped · compact", locale = "zh-rCN", widthDp = 320, heightDp = 800, fontScale = 1.3f)
 @Composable
 private fun StoppedMonitorPreview() = MonitorPreview(live = false, dark = false)

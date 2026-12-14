@@ -61,7 +61,7 @@ internal val LocalVoltSetColors = staticCompositionLocalOf { LightSemanticColors
 
 // Cool neutral surfaces keep the readouts in focus, with teal reserved for the
 // selected control and amber/red reserved for warnings and errors.
-private val LightScheme = lightColorScheme(
+internal val LightScheme = lightColorScheme(
     primary = Color(0xFF00665D),
     onPrimary = Color(0xFFFFFFFF),
     primaryContainer = Color(0xFFCBEFE7),
@@ -89,7 +89,7 @@ private val LightScheme = lightColorScheme(
     onErrorContainer = Color(0xFF8C1D18),
 )
 
-private val DarkScheme = darkColorScheme(
+internal val DarkScheme = darkColorScheme(
     primary = Color(0xFF82DBCA),
     onPrimary = Color(0xFF00382F),
     primaryContainer = Color(0xFF123D39),
@@ -136,7 +136,11 @@ internal fun VoltSetTheme(
 ) {
     val scheme = if (darkTheme) DarkScheme else LightScheme
     val semantic = if (darkTheme) DarkSemanticColors else LightSemanticColors
-    CompositionLocalProvider(LocalVoltSetColors provides semantic) {
+    val glass = if (darkTheme) DarkInstrumentGlass else LightInstrumentGlass
+    CompositionLocalProvider(
+        LocalVoltSetColors provides semantic,
+        LocalInstrumentGlass provides glass,
+    ) {
         MaterialTheme(
             colorScheme = scheme,
             typography = VoltSetTypography,

@@ -606,10 +606,11 @@ internal fun BootStateReadout(
             )
             CdtBadgeChip(cdt)
         }
+        val glassShape = RoundedCornerShape(13.dp)
         Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(13.dp),
-            color = scheme.primaryContainer,
+            modifier = Modifier.fillMaxWidth().instrumentGlass(LocalInstrumentGlass.current.bootReadout, glassShape),
+            shape = glassShape,
+            color = Color.Transparent,
             contentColor = scheme.onPrimaryContainer,
         ) {
             BoxWithConstraints(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
