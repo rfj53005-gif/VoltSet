@@ -27,8 +27,24 @@ data class PerCoreVoltage(
     val freqKhz: Int,
     val activeMv: Int?,
     val setMv: Int?,
+    val onlineReported: Boolean = true,
 ) {
     val isPowered: Boolean get() = activeMv != null
+
+    /** Core status and load come from CPU counters, not the shared PMIC rail. */
+    fun loadLabel(): String = when {
+        !onlineReported -> "未读到"
+        !online -> "离线"
+        loadPct != null -> "${loadPct}%"
+        else -> "在线"
+    }
+}
+
+/** Missing telemetry is distinct from an explicit power-collapsed rail. */
+internal fun cpuRailVoltageLabel(rail: RailVoltage?): String = when {
+    rail == null -> "未读到"
+    !rail.isActive -> "簇休眠"
+    else -> "${rail.validMv} mV"
 }
 
 /** Snapshot of SM8850 PMH0110 real-time closed-loop rail voltages. */
@@ -376,6 +392,7 @@ object QptPowerParser {
                 freqKhz = if (powered) freq else 0,
                 activeMv = if (online) rail?.activeMv else null,
                 setMv = rail?.setMv,
+                onlineReported = status != null,
             )
         }
         return out

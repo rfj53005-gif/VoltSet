@@ -118,6 +118,27 @@ class SharedContractParityTest {
         assertFalse(afterReboot.needsStockRestage)
     }
 
+    @Test
+    fun ambiguousScmiNeverSavesStockBaselineEvenWithStockSdamReadback() {
+        val original = parseGoldenSnapshotPureJvm(File(resolveFixturesDir(), "status-golden.txt").readText())
+        for (first in listOf(0, 1)) {
+            val clean = original.copy(
+                sdamCpussIndex = first,
+                bootSet = BootSetStatus(first, 1, null, null, scmiInferredIndex = 1),
+                cdtStatus = original.cdtStatus.copy(state = CdtState.STOCK, key7Value = 0),
+            )
+            assertTrue("Valid stock control, first SDAM=$first", clean.canSaveStockBaseline)
+            val ambiguous = clean.copy(bootSet = clean.bootSet.copy(
+                scmiInferredIndex = null,
+                scmiAmbiguousAcrossDriftModels = true,
+            ))
+            assertEquals(1, ambiguous.bootCpussIndex)
+            assertFalse(ambiguous.canSaveStockBaseline)
+            assertNull(ambiguous.pendingSetIndex)
+            assertFalse(ambiguous.needsStockRestage)
+        }
+    }
+
     private fun resolveFixturesDir(): File {
         val candidates = listOf(
             File("shared-fixtures"),

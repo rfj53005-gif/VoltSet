@@ -337,6 +337,20 @@ class QptPowerMonitorTest {
         assertEquals(0, collapsed[6].freqKhz)
     }
 
+    @Test
+    fun telemetryLabelsKeepMissingRailAndUnknownLoadSeparateFromSleep() {
+        assertEquals("未读到", cpuRailVoltageLabel(null))
+        assertEquals("簇休眠", cpuRailVoltageLabel(RailVoltage(0, 600)))
+        assertEquals("616 mV", cpuRailVoltageLabel(RailVoltage(616, 620)))
+        val cores = QptPowerParser.buildPerCoreVoltages(
+            voltages = null,
+            coreStatuses = listOf(CpuCoreStatus(0, true, 0), CpuCoreStatus(1, false), CpuCoreStatus(2, true)),
+            cpu0FreqKhz = 0,
+            cpu1FreqKhz = 0,
+        )
+        assertEquals(listOf("0%", "离线", "在线", "未读到"), cores.take(4).map { it.loadLabel() })
+    }
+
     private fun assertNullableEquals(expected: Double?, actual: Double?) {
         if (expected == null) {
             assertNull(actual)

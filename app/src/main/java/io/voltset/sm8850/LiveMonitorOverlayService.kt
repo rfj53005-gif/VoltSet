@@ -25,6 +25,7 @@ import android.widget.TextView
 import io.voltset.sm8850.core.PerCoreVoltage
 import io.voltset.sm8850.core.QptPowerParser
 import io.voltset.sm8850.core.RailVoltage
+import io.voltset.sm8850.core.cpuRailVoltageLabel
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -98,10 +99,10 @@ class LiveMonitorOverlayService : Service() {
         if (manager.getNotificationChannel(CHANNEL_ID) == null) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "VoltSet 实时核心电压悬浮窗",
+                "VoltSet 实时簇电压悬浮窗",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "悬浮显示 PMIC 实测核心电压与硬件功耗"
+                description = "悬浮显示 PMIC 实测簇电压与硬件功耗"
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)
@@ -120,7 +121,7 @@ class LiveMonitorOverlayService : Service() {
         )
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_bolt)
-            .setContentTitle("VoltSet 实时核心电压监测中")
+            .setContentTitle("VoltSet 实时簇电压监测中")
             .setContentText("点击返回 VoltSet，或点下方按钮关闭悬浮窗")
             .setContentIntent(openIntent)
             .addAction(Notification.Action.Builder(null, "关闭悬浮窗", stopIntent).build())
@@ -159,7 +160,7 @@ class LiveMonitorOverlayService : Service() {
         }
 
         val title = TextView(this).apply {
-            text = "VoltSet · 8核电压"
+            text = "VoltSet · 逐核负载 + 簇电压"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTextColor(Color.rgb(125, 211, 252))
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -287,12 +288,9 @@ class LiveMonitorOverlayService : Service() {
     }
 
     private fun applyModeVisibility() {
-        titleView?.text = if (perCoreMode) "VoltSet · 8核电压" else "VoltSet · 实时电压"
-        modeToggleView?.text = if (perCoreMode) "简略" else "8核"
-        val compactVis = if (perCoreMode) View.GONE else View.VISIBLE
+        titleView?.text = if (perCoreMode) "VoltSet · 逐核负载 + 簇电压" else "VoltSet · 实时电压"
+        modeToggleView?.text = if (perCoreMode) "简略" else "负载"
         val coreVis = if (perCoreMode) View.VISIBLE else View.GONE
-        cpu0Line?.visibility = compactVis
-        cpu1Line?.visibility = compactVis
         coreRows.forEach { it.visibility = coreVis }
         val view = overlayView
         val params = layoutParams
@@ -309,21 +307,17 @@ class LiveMonitorOverlayService : Service() {
 
         val err = telemetry.error
         if (!telemetry.running && err != null) {
-            if (perCoreMode && coreRows.size >= 4) {
-                coreRows[0].text = "采样中断"
-                coreRows[1].text = err.take(28)
-                coreRows[2].text = ""
-                coreRows[3].text = ""
-            } else {
-                row0.text = "采样中断"
-                row1.text = err.take(28)
-            }
+            row0.text = "采样中断"
+            row1.text = err.take(28)
+            coreRows.forEach { it.text = "" }
             row2.text = "点击右上角 ✕ 关闭"
             return
         }
 
         val v = telemetry.activeVoltages
         val scmiRows = LiveTelemetryHub.scmiRows
+        row0.text = formatCpuRow("APC0 簇", 0, telemetry.activeCpu0FreqKhz, v?.apc0, scmiRows)
+        row1.text = formatCpuRow("APC1 簇", 1, telemetry.activeCpu1FreqKhz, v?.apc1, scmiRows)
         if (perCoreMode && coreRows.size >= 4) {
             val perCore = QptPowerParser.buildPerCoreVoltages(
                 voltages = v,
@@ -336,9 +330,6 @@ class LiveMonitorOverlayService : Service() {
                 val right = perCore[pairIdx * 2 + 1]
                 coreRows[pairIdx].text = "${formatCoreToken(left)} | ${formatCoreToken(right)}"
             }
-        } else {
-            row0.text = formatCpuRow("小核", 0, telemetry.activeCpu0FreqKhz, v?.apc0, scmiRows)
-            row1.text = formatCpuRow("大核", 1, telemetry.activeCpu1FreqKhz, v?.apc1, scmiRows)
         }
 
         val gpuText = when (val g = v?.gfx) {
@@ -355,14 +346,8 @@ class LiveMonitorOverlayService : Service() {
         row2.text = "$gpuText$cpuMw$temp"
     }
 
-    private fun formatCoreToken(core: PerCoreVoltage): String = when {
-        core.activeMv != null -> {
-            val load = core.loadPct?.let { " $it%" }.orEmpty()
-            "C${core.coreId} ${core.activeMv}mV$load"
-        }
-        !core.online -> "C${core.coreId} 离线"
-        else -> "C${core.coreId} 休眠"
-    }
+    private fun formatCoreToken(core: PerCoreVoltage): String =
+        "C${core.coreId} ${core.loadLabel()}"
 
     private fun formatCpuRow(
         label: String,
@@ -371,19 +356,15 @@ class LiveMonitorOverlayService : Service() {
         rail: RailVoltage?,
         scmiRows: List<io.voltset.sm8850.core.VoltageDiffRow>,
     ): String {
-        val freqStr = if (freqKhz > 0) String.format(Locale.US, "%.2fG", freqKhz / 1_000_000.0) else "休眠"
-        if (rail == null) {
-            return "$label  -- mV  $freqStr"
-        }
-        if (!rail.isActive) {
-            return "$label  休眠断电 (${rail.setMv}mV)"
-        }
+        val freqStr = if (freqKhz > 0) String.format(Locale.US, "%.2fG", freqKhz / 1_000_000.0) else "频率未读到"
+        if (rail == null) return "$label  电压未读到"
+        if (!rail.isActive) return "$label  ${cpuRailVoltageLabel(rail)} (设定 ${rail.setMv} mV)"
         val scmiMv = QptPowerParser.matchScmiVoltageMv(scmiRows, domain, freqKhz)
         val deltaStr = scmiMv?.let {
             val d = rail.validMv - it
             if (d < 0) " (${d}mV)" else if (d > 0) " (+${d}mV)" else " (0)"
         }.orEmpty()
-        return "$label  ${rail.validMv}mV  $freqStr$deltaStr"
+        return "$label  ${cpuRailVoltageLabel(rail)}  $freqStr$deltaStr"
     }
 
     companion object {

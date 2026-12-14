@@ -2386,7 +2386,7 @@
     const canWriteOverrides = snapshot.adjAvailable && snapshot.adjSetNodePresent;
     const overrideLockedByFirmware = Boolean(pdpCdb && pdpCdb.overrideSetId !== null && pdpCdb.overrideSetId !== 0);
     const canSaveStockBaseline =
-      snapshot.bootCpussIndex === 1 && !scmiDisagreesWithStock &&
+      snapshot.bootCpussIndex === 1 && !scmiDisagreesWithStock && !snapshot.bootSet.scmiAmbiguousAcrossDriftModels &&
       (snapshot.bootSet.firstSdamIndex === 1 || snapshot.bootSet.stockResetToZeroAfterSet1) &&
       !snapshot.bootSet.rebootReadbackMismatch &&
       !snapshot.cdtStatus.key7Enabled &&

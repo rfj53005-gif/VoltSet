@@ -75,6 +75,7 @@ import io.voltset.sm8850.core.CpuCoreStatus
 import io.voltset.sm8850.core.DeviceSnapshot
 import io.voltset.sm8850.core.LiveRailVoltages
 import io.voltset.sm8850.core.PerCoreVoltage
+import io.voltset.sm8850.core.cpuRailVoltageLabel
 import io.voltset.sm8850.core.QptInstantPower
 import io.voltset.sm8850.core.QptPowerParser
 import io.voltset.sm8850.core.RailVoltage
@@ -674,7 +675,7 @@ private fun VoltageRowItem(
 }
 
 private enum class TelemetryChartMode(val label: String) {
-    VOLTAGE("核心电压曲线"),
+    VOLTAGE("簇电压曲线"),
     POWER("硬件功耗曲线"),
 }
 
@@ -726,7 +727,7 @@ private fun QptPowerCard(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = if (isSm8850) "实时核心电压与功耗" else "硬件实时功耗 (QPT)",
+                        text = if (isSm8850) "实时簇电压与功耗" else "硬件实时功耗 (QPT)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
@@ -967,7 +968,7 @@ private fun QptPowerCard(
 }
 
 private enum class LiveVoltageViewMode(val label: String) {
-    PER_CORE("8 核分开"),
+    PER_CORE("逐核负载"),
     BY_CLUSTER("按簇汇总"),
 }
 
@@ -993,7 +994,7 @@ private fun LiveVoltageSection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "实时核心电压 · PMIC 实测（闭环）",
+                text = "实时簇电压 · PMIC 实测（闭环）",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1044,7 +1045,7 @@ private fun LiveVoltageSection(
                     LiveCoreVoltageBox(
                         title = "小核 CPU0–5 · APC0",
                         rail = voltages.apc0,
-                        freqText = cpu0FreqKhz.takeIf { it > 0 }?.let { formatFreqMhz(it.toLong()) } ?: "休眠",
+                        freqText = cpu0FreqKhz.takeIf { it > 0 }?.let { formatFreqMhz(it.toLong()) } ?: "频率未读到",
                         scmiPlannedMv = QptPowerParser.matchScmiVoltageMv(rows, 0, cpu0FreqKhz),
                         accentColor = semantic.goodAccent,
                         modifier = Modifier.weight(1f),
@@ -1052,7 +1053,7 @@ private fun LiveVoltageSection(
                     LiveCoreVoltageBox(
                         title = "大核 CPU6–7 · APC1",
                         rail = voltages.apc1,
-                        freqText = cpu1FreqKhz.takeIf { it > 0 }?.let { formatFreqMhz(it.toLong()) } ?: "休眠",
+                        freqText = cpu1FreqKhz.takeIf { it > 0 }?.let { formatFreqMhz(it.toLong()) } ?: "频率未读到",
                         scmiPlannedMv = QptPowerParser.matchScmiVoltageMv(rows, 1, cpu1FreqKhz),
                         accentColor = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.weight(1f),
@@ -1114,7 +1115,8 @@ private fun ClusterCoreVoltageGroup(
     accentColor: Color,
 ) {
     val semantic = LocalVoltSetColors.current
-    val freqLabel = if (rail?.isActive == true && freqKhz > 0) formatFreqMhz(freqKhz.toLong()) else "休眠"
+    val freqLabel = freqKhz.takeIf { it > 0 && rail?.isActive != false }
+        ?.let { " · ${formatFreqMhz(it.toLong())}" }.orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1122,7 +1124,7 @@ private fun ClusterCoreVoltageGroup(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "$header · $freqLabel",
+                text = "$header · ${cpuRailVoltageLabel(rail)}$freqLabel",
                 style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
@@ -1186,22 +1188,10 @@ private fun CoreVoltageCell(
     modifier: Modifier = Modifier,
 ) {
     val semantic = LocalVoltSetColors.current
-    val powered = core.isPowered
-    val loadText = when {
-        !core.online -> "离线"
-        !powered -> "休眠"
-        core.loadPct != null -> "${core.loadPct}%"
-        else -> "空闲"
-    }
-    val mvText = when {
-        core.activeMv != null -> "${core.activeMv} mV"
-        !core.online -> "离线"
-        else -> "休眠断电"
-    }
+    val hasLoad = core.onlineReported && core.online && core.loadPct != null
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
-        border = if (powered) BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)) else null,
         modifier = modifier,
     ) {
         Column(
@@ -1211,52 +1201,18 @@ private fun CoreVoltageCell(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "CPU ${core.coreId}",
-                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = loadText,
-                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
-                    fontFamily = FontFamily.Monospace,
-                    color = if (powered && (core.loadPct ?: 0) >= 70) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text("CPU ${core.coreId}", style = MaterialTheme.typography.labelSmall.merge(TabularStyle))
+                Text(core.loadLabel(), style = MaterialTheme.typography.labelSmall.merge(TabularStyle))
             }
-            Text(
-                text = mvText,
-                style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
-                fontWeight = FontWeight.Bold,
-                color = if (powered) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (core.online && core.loadPct != null) {
-                val frac = (core.loadPct / 100f).coerceIn(0.03f, 1f)
+            if (hasLoad) {
+                val frac = (checkNotNull(core.loadPct) / 100f).coerceIn(0f, 1f)
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(999.dp))
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(999.dp))
                         .background(semantic.trackBackground),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(frac)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (powered) accentColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)),
-                    )
+                    Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(accentColor))
                 }
-            } else if (!powered && core.setMv != null) {
-                Text(
-                    text = "设定 ${core.setMv} mV",
-                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-                )
             }
         }
     }
@@ -1289,11 +1245,7 @@ private fun LiveCoreVoltageBox(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = when {
-                    rail == null -> "-- mV"
-                    rail.isActive -> "${rail.validMv} mV"
-                    else -> "休眠断电"
-                },
+                text = cpuRailVoltageLabel(rail),
                 style = MaterialTheme.typography.titleLarge.merge(TabularStyle),
                 fontWeight = FontWeight.Bold,
                 color = if (isActive) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2331,9 +2283,9 @@ private fun CpuStressCard(
                                 add("均频 ${state.cpuStressAvgCpu0Mhz ?: 0}/${state.cpuStressAvgCpu1Mhz ?: 0} MHz")
                             }
                             if (state.cpuStressRunning && state.liveVoltages != null) {
-                                val v0 = state.liveVoltages.apc0?.activeMv?.let { "${it}" } ?: "--"
-                                val v1 = state.liveVoltages.apc1?.activeMv?.let { "${it}" } ?: "休眠"
-                                add("实时压 $v0/$v1 mV")
+                                val v0 = cpuRailVoltageLabel(state.liveVoltages.apc0)
+                                val v1 = cpuRailVoltageLabel(state.liveVoltages.apc1)
+                                add("APC0 $v0 / APC1 $v1")
                             }
                         }.joinToString(" · ")
                         if (qptLine.isNotEmpty()) {

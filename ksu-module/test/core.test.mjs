@@ -315,6 +315,30 @@ test('inferRunningSetFromScmi matches golden & fallback profiles, breaks ties by
   assert.match(report, /SCMI核对=6\(Pass1\(err=0\.2mV\)\)/);
 });
 
+test('Ambiguous SCMI blocks stock baseline capture without demanding a reboot', () => {
+  for (const first of [0, 1]) {
+    function snapshot(inferred, ambiguous) {
+      return C.enrichSnapshotHelpers({
+        bootSet: C.computeBootSetStatus({
+          firstSdamIndex: first, previousTargetIndex: 1, stagedThisBootIndex: null,
+          firmwareIndex: null, scmiInferredIndex: inferred,
+          scmiAmbiguousAcrossDriftModels: ambiguous,
+        }),
+        sdamCpussIndex: first, sdamGlobalIndex: 1, pdpCdb: null,
+        adjAvailable: true, adjSetNodePresent: true,
+        cdtStatus: {state: 'STOCK', key7Enabled: false},
+        scmiPoints: [{domain: 0}, {domain: 1}], compatibility: {level: 'SUPPORTED'},
+      });
+    }
+    assert.equal(snapshot(1, false).canSaveStockBaseline, true);
+    const ambiguous = snapshot(null, true);
+    assert.equal(ambiguous.bootCpussIndex, 1);
+    assert.equal(ambiguous.canSaveStockBaseline, false);
+    assert.equal(ambiguous.pendingReboot, false);
+    assert.equal(ambiguous.needsStockRestage, false);
+  }
+});
+
 test('SCMI reports overlapping unshifted and drifted Sets without claiming either is running', () => {
   const base = [28, 29].flatMap((count, domain) =>
     Array.from({ length: count }, (_, levelIndex) => ({

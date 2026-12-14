@@ -1,4 +1,4 @@
-# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.9`)
+# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.10`)
 
 面向 **Qualcomm Snapdragon 8 Elite Gen 5 (`SM8850` / 6.12 Android 16)** 的纯本地 Root 降压、硬件限位分析、功耗监测与稳定性验证工具，同时提供 **Android 客户端 (Jetpack Compose)** 与 **KernelSU WebUI 模块 (`voltset-sm8850-ksu`)**。
 
@@ -6,6 +6,11 @@
 > **仅限个人调试与研究。** 降压、超频或修改 `vendor_boot` GPU 频率电压表存在黑屏、死机、重启或无法开机的风险；**GPU 修改强烈建议先导出原厂备份，并确认设备已解除或处理好 AVB (`vbmeta`) 校验。**
 
 ---
+
+## v0.6.10 变更
+
+- Android 和 KernelSU WebUI：SDAM 看似 Set 1，但 SCMI 无法区分跨漂移档位时，不再自动或手动保存原厂基线。已有基线不会被自动改写或清除。
+- Android 电压页和悬浮窗：供电轨按簇显示，逐核只显示负载和在线状态；没有读数不再当作休眠。
 
 ## v0.6.9 变更
 
@@ -26,7 +31,7 @@
 
 ---
 
-## 核心功能 (`v0.6.9`)
+## 核心功能 (`v0.6.10`)
 
 ### 1. CPU OEM Set 1–7 切换与双核簇实时频压解析
 - 通过 `XBL/PDP -> PMK8850 SDAM2 (0x7151) -> pdp_cdb OEM Set 1–7` 实现免刷 `pdp` 分区的官方降压档位切换（切换需重启生效）。
@@ -106,5 +111,5 @@ node --test ksu-module/test/core.test.mjs ksu-module/test/backend.test.mjs
 ### 3. 打包 KernelSU WebUI 模块
 ```bash
 ./scripts/build-ksu-module.sh
-# 输出产物：build/ksu/VoltSet-KSU-v0.6.9.zip（文件名随 version.properties 自动更新）
+# 输出产物：build/ksu/VoltSet-KSU-v0.6.10.zip（文件名随 version.properties 自动更新）
 ```
