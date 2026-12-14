@@ -74,6 +74,26 @@ internal data class VoltSetUiState(
     val busy: Boolean get() = loading || busyAction != null
     val controlsEnabled: Boolean get() = snapshot != null && !busy && error == null
 
+    val powerRecordSetIndex: Int?
+        get() = if (controlsEnabled && snapshot?.cdtStatus?.key7Enabled == false) {
+            snapshot.bootSet.powerRecordSetIndex
+        } else null
+
+    val powerRecordHint: String
+        get() = when {
+            !controlsEnabled -> "设备状态未确认，请刷新后再记录"
+            snapshot?.cdtStatus?.key7Enabled == true -> "CDT Key 7 已开启，SCMI 无法核对档位，仅显示功耗"
+            powerRecordSetIndex == null -> "SCMI 未唯一确认当前档位，仅显示功耗，不写入历史"
+            else -> "至少需要 3 个中核和大核功耗都有效的采样区间"
+        }
+
+    /** Shared by the button and the actual save handler; each click rechecks current state. */
+    fun currentPowerRecord(recordedAtMs: Long): SavedSetPowerRecord? {
+        val id = powerRecordSetIndex ?: return null
+        val stats = qptSession?.takeIf { it.sampleCount >= 3 } ?: return null
+        return QptPowerParser.buildSavedRecord(id, stats, recordedAtMs)
+    }
+
     fun canRefreshOnResume(lastSuccessfulRefreshMs: Long?, nowMs: Long): Boolean =
         !busy && !cpuStressRunning && !qptMonitoring &&
             selectedTab != VoltSetTab.GPU && pendingConfirmSet == null && !showRebootConfirm &&
@@ -209,6 +229,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
             scmiInferredIndex = scmiInference.setId,
             scmiInferenceSummary = scmiInference.summary,
             scmiAmbiguousAcrossDriftModels = scmiInference.ambiguousAcrossDriftModels,
+            scmiUsedHint = scmiInference.usedHint,
         )
         val activeSet = updatedBootSet.runningIndex?.let { id -> snap.pdpCdb?.sets?.firstOrNull { it.setId == id } }
         val updated = snap.copy(
@@ -349,17 +370,12 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
 
     fun saveCurrentSetPowerRecord() {
         val current = _state.value
-        val setId = current.snapshot?.bootCpussIndex
-        val stats = current.qptSession
-        if (setId == null || stats == null) {
-            showMessage("请先开启功耗监测并确认当前开机 Set 档位")
+        val record = current.currentPowerRecord(System.currentTimeMillis())
+        if (record == null) {
+            showMessage(current.powerRecordHint)
             return
         }
-        if (stats.sampleCount < MIN_SAVE_SAMPLES) {
-            showMessage("请先至少连续采样 $MIN_SAVE_SAMPLES 次再记录档位均功耗")
-            return
-        }
-        val record = QptPowerParser.buildSavedRecord(setId, stats, System.currentTimeMillis()) ?: return
+        val setId = record.setId
         val next = current.savedPowerRecords + (setId to record)
         persistPowerRecords(next)
         _state.update {
@@ -484,42 +500,16 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         viewModelScope.launch {
             attempt {
                 val result = backend.applySet(snap.bootId, target.setId, cpussIdx, globalIdx, snap.pdpCdbSha256)
-                var syncNote = ""
-                val arSnap = current.autoRestore
-                var updatedAutoRestore = arSnap
-                val arCfg = arSnap?.config
-                if (arSnap != null && arCfg?.enabled == true) {
-                    if (result.sdamCpussIndex == 1) {
-                        attempt {
-                            backend.setAutoRestore(false, arCfg.targetSet, snap.bootId, snap.pdpCdbSha256)
-                        }.onSuccess { nextCfg ->
-                            AutoRestoreReceiver.setLocalEnabled(getApplication(), nextCfg.enabled)
-                            updatedAutoRestore = arSnap.copy(config = nextCfg)
-                            syncNote = "（已同时关闭开机自动写入）"
-                        }.onFailure { error ->
-                            syncNote = "；关闭开机自动写入失败：${error.message}。请核对开机配置。"
-                        }
-                    } else if (result.sdamCpussIndex in 2..7 &&
-                        arCfg.targetSet != result.sdamCpussIndex &&
-                        arCfg.pdpCdbSha256 != null &&
-                        arCfg.pdpCdbSha256 == snap.pdpCdbSha256
-                    ) {
-                        attempt {
-                            backend.setAutoRestore(
-                                true,
-                                result.sdamCpussIndex,
-                                snap.bootId,
-                                snap.pdpCdbSha256,
-                                arCfg.allowCdtKey7,
-                            )
-                        }.onSuccess { nextCfg ->
-                            AutoRestoreReceiver.setLocalEnabled(getApplication(), nextCfg.enabled)
-                            updatedAutoRestore = arSnap.copy(config = nextCfg)
-                            syncNote = "（开机自动写入已同步为 Set ${result.sdamCpussIndex}）"
-                        }.onFailure { error ->
-                            syncNote = "；同步开机目标失败：${error.message}。请核对开机配置。"
-                        }
-                    }
+                // The backend returned the configuration under the Set-write lock. Never
+                // re-enable an old target from the UI cache in a second transaction.
+                val cfg = result.autoRestoreConfig
+                AutoRestoreReceiver.setLocalEnabled(getApplication(), cfg.enabled)
+                val updatedAutoRestore = current.autoRestore?.copy(config = cfg) ?: AutoRestoreSnapshot(config = cfg)
+                val syncNote = when (result.autoRestoreSync) {
+                    "disabled" -> "（已同时关闭开机自动写入）"
+                    "updated" -> "（开机自动写入已同步为 Set ${result.sdamCpussIndex}）"
+                    "failed" -> "；未能同步开机目标，请核对开机配置。"
+                    else -> ""
                 }
                 Triple(result, updatedAutoRestore, syncNote)
             }.onSuccess { (result, updatedAutoRestore, syncNote) ->
@@ -663,6 +653,5 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     companion object {
         private const val PREFS_NAME = "voltset_power_records"
         private const val KEY_RECORDS = "records_v1"
-        private const val MIN_SAVE_SAMPLES = 3
     }
 }

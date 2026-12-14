@@ -54,7 +54,7 @@
 - 内嵌 `arm64-v8a` 原生 C 采样器 **`vsetqpt`**（基于 `CLOCK_BOOTTIME` 与内核 sysfs）：
   - 毫秒级流式采集 `cpu-m` / `cpu-l` / `gpu` / `nsp` 电源轨功耗（能量寄存器优先，`power_uw` 自动兜底）。
   - 同步采集 **CPU 双簇实时频率** 与 **SoC/CPU 热敏温区温度 (`TEMP_CPU_MC`)**。
-  - Android 客户端与 KernelSU WebUI 均支持 **实时功耗曲线 (Sparkline)** 与 **双端互通的 Set 1–7 历史功耗记录**（12 列 CSV 持久化，向后兼容旧 9 列格式）。
+  - Android 客户端与 KernelSU WebUI 均支持 **实时功耗曲线 (Sparkline)** 与 **双端互通的 Set 1–7 历史功耗记录**（12 列 CSV 持久化，向后兼容旧 9 列格式）。只有 SCMI 唯一匹配且与当前档位一致时才允许按 Set 归档；仅有 SDAM、依赖提示消歧、存在冲突或因 CDT Key 7 无法核对时仍可查看功耗。
 
 ### 4. Adreno GPU `vendor_boot` 编辑器与 GLES3 压测 (`GpuEditor`)
 - 解析并修改 `vendor_boot` 中的设备树 `qcom,gpu-pwrlevels-*` 频率、Corner Voltage Level 与 ACD 校准档位：
@@ -65,7 +65,8 @@
 
 ### 5. KernelSU WebUI 模块与双端互通
 - 提供独立可用的 KernelSU / APatch WebUI 模块（`ksu-module`）：
-  - **开机自动恢复与双保险熔断 (`boot-completed.sh`)**：校验 `pdp_cdb` SHA-256 指纹与异常 `boot_reason` 计数；若检测到异常重启（如 `panic` / `watchdog` / `tsens`）或连续超限失败，自动熔断退回安全状态（`Set 1` / 关闭自动恢复）。
+  - **开机自动写入（可选）**：写入前核对 `pdp_cdb` SHA-256 指纹与 CDT 状态。检测到指定异常重启原因（如 `panic` / `watchdog`）或匹配的 pstore 崩溃记录时，会跳过本次写入并尝试关闭自动写入。**不会自动回退到 Set 1**，也不保证在系统无法启动时提供保护。
+  - **手动还原 Set 1**：在同一把锁内先关闭共享的自动写入配置，再暂存 Set 1；关闭未确认时不写入，暂存失败时不会重新开启旧配置。实际档位需在重启后核对。
   - Android 与 WebUI 共用 `/data/adb/voltset/persistent/` 下的 `auto-restore.conf` 与 `power-records.csv`。
   - 支持在应用内一键导出脱敏 **诊断信息 ZIP 包 (`DiagnosticExporter`)**。
 

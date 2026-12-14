@@ -1,5 +1,6 @@
 package io.voltset.sm8850.core
 
+import io.voltset.sm8850.VoltSetUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -137,6 +138,37 @@ class SharedContractParityTest {
             assertNull(ambiguous.pendingSetIndex)
             assertFalse(ambiguous.needsStockRestage)
         }
+    }
+
+    @Test
+    fun actualPowerSaveGateRequiresConfirmedRunningSetAndCurrentState() {
+        val original = parseGoldenSnapshotPureJvm(File(resolveFixturesDir(), "status-golden.txt").readText())
+        val session = QptPowerParser.summarizeSession(List(3) { QptInstantPower(180.0, 120.0, null, null, 1_000) })!!
+        fun state(boot: BootSetStatus) =
+            VoltSetUiState(snapshot = original.copy(bootSet = boot), qptSession = session)
+
+        for (boot in listOf(
+            BootSetStatus(1, 1, null, null),
+            BootSetStatus(1, 1, null, null, 6),
+            BootSetStatus(6, 6, null, null, 1),
+            BootSetStatus(1, 1, null, null, scmiAmbiguousAcrossDriftModels = true),
+            BootSetStatus(6, 6, null, null, 6, scmiUsedHint = true),
+            BootSetStatus(1, null, null, 4, 1),
+            BootSetStatus(null, null, 6, null),
+        )) {
+            assertNull(state(boot).powerRecordSetIndex)
+            assertNull(state(boot).currentPowerRecord(456))
+        }
+        val confirmed = state(BootSetStatus(6, 6, 1, null, 6))
+        assertEquals(6, confirmed.currentPowerRecord(456)?.setId) // Pending Set 1 is not active.
+        assertEquals(300, confirmed.currentPowerRecord(456)?.avgCpuTotalMw)
+        assertEquals(1, state(BootSetStatus(0, 1, null, null, 1)).currentPowerRecord(456)?.setId)
+        val key7 = original.copy(bootSet = confirmed.snapshot!!.bootSet, cdtStatus = original.cdtStatus.copy(key7Value = 1))
+        assertNull(confirmed.copy(snapshot = key7).currentPowerRecord(456))
+        assertEquals(6, key7.bootCpussIndex)
+        assertNull(confirmed.copy(loading = true).currentPowerRecord(456))
+        assertNull(confirmed.copy(error = "stale").currentPowerRecord(456))
+        assertNull(confirmed.copy(qptSession = session.copy(sampleCount = 2)).currentPowerRecord(456))
     }
 
     private fun resolveFixturesDir(): File {
@@ -286,6 +318,8 @@ class SharedContractParityTest {
             firmwareIndex = firmwareOverride,
             scmiInferredIndex = scmiInference.setId,
             scmiInferenceSummary = scmiInference.summary,
+            scmiAmbiguousAcrossDriftModels = scmiInference.ambiguousAcrossDriftModels,
+            scmiUsedHint = scmiInference.usedHint,
         )
         val activeSet = bootSet.runningIndex?.let { id -> pdpCdb.sets.firstOrNull { it.setId == id } }
         val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)

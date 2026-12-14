@@ -145,7 +145,7 @@ internal fun VoltageScreen(
                         state = state,
                         rows = rows,
                         isSm8850 = snapshot.isSm8850,
-                        bootSetId = snapshot.bootCpussIndex,
+                        bootSetId = state.powerRecordSetIndex,
                         onToggleMonitor = onToggleQptMonitor,
                         onToggleOverlay = onToggleOverlayMonitor,
                         onResetSession = onResetQptSession,
@@ -918,6 +918,10 @@ private fun QptPowerCard(
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
+                        val canSavePower = state.currentPowerRecord(0L) != null
+                        if (!canSavePower) {
+                            Text(state.powerRecordHint, style = MaterialTheme.typography.bodySmall)
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -928,7 +932,7 @@ private fun QptPowerCard(
                             }
                             OutlinedButton(
                                 onClick = onSaveRecord,
-                                enabled = bootSetId != null && session.sampleCount >= 3 && session.avgCpuTotalMw != null,
+                                enabled = canSavePower,
                             ) {
                                 Text(bootSetId?.let { "记录为 Set $it 均功耗" } ?: "档位待确认")
                             }

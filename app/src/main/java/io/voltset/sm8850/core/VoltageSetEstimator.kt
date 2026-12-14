@@ -171,6 +171,7 @@ object VoltageSetEstimator {
         val setId: Int?,
         val summary: String,
         val ambiguousAcrossDriftModels: Boolean = false,
+        val usedHint: Boolean = false,
     )
 
     /**
@@ -301,7 +302,7 @@ object VoltageSetEstimator {
             }
             for (hint in preferredHintSetIds) {
                 if (contenders.any { it.setId == hint }) {
-                    return ScmiInferenceResult(hint, "${prefix}提示消歧(候选${ids}, err=${errStr}mV)")
+                    return ScmiInferenceResult(hint, "${prefix}提示消歧(候选${ids}, err=${errStr}mV)", usedHint = true)
                 }
             }
             val tiePrefix = if (pass2) "Pass2平票" else "平票无法区分"

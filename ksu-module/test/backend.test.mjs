@@ -113,6 +113,77 @@ test('manual Set writes recheck firmware and current indices under lock and allo
   assert.equal(readByte(), 0x99);
 });
 
+test('Set 1 disarms the shared config under lock; invalid state and failed disarm do not write SDAM', (t) => {
+  const f = fixture(t);
+  const readByte = mockSdam(f);
+  const hash = f.fingerprint();
+  assert.equal(f.backend('set_auto_restore', '1', '6', BOOT, hash).status, 0);
+  const armed = fs.readFileSync(f.at(CONF), 'utf8');
+  for (const args of [[BOOT, '1', '3', '1'], [BOOT, '1', '2', '0'], ['stale', '1', '2', '1']]) {
+    assert.notEqual(f.backend('set_override', ...args).status, 0);
+    assert.equal(fs.readFileSync(f.at(CONF), 'utf8'), armed);
+    assert.equal(readByte(), 0xa9);
+  }
+  // A failed config replacement must abort before the SDAM write.
+  f.stub('mv', 'case "$*" in *auto-restore.conf*) exit 1 ;; esac\nexec /bin/mv "$@"');
+  const failed = f.backend('set_override', BOOT, '1', '2', '1');
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /未写入 Set 1/);
+  assert.equal(fs.readFileSync(f.at(CONF), 'utf8'), armed);
+  assert.equal(readByte(), 0xa9);
+  fs.unlinkSync(f.at('/bin/mv'));
+  const done = f.backend('set_override', BOOT, '1', '2', '1');
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, /^AUTO_RESTORE_SYNC=disabled$/m);
+  assert.equal(fs.readFileSync(f.at(CONF), 'utf8'), 'enabled=0\ntarget_set=\n');
+  assert.equal(readByte(), 0x99);
+  assert.equal(f.backend('auto_restore', '--recheck').status, 0);
+  f.write('/proc/sys/kernel/random/boot_id', '00000000-0000-0000-0000-000000000002\n');
+  assert.equal(f.boot().status, 0);
+  assert.equal(readByte(), 0x99);
+  assert.equal(fs.existsSync(f.at(STATUS)), false);
+});
+
+test('failed debugfs readback leaves auto-restore disarmed and reports the partial result', (t) => {
+  const f = fixture(t);
+  const node = '/sys/kernel/debug/qcom_voltage_adj';
+  f.write(node + '/set_overrides', 'untouched');
+  f.write(node + '/get_overrides', 'CPUSS rails index: 2\nGlobal rails index: 1\n');
+  f.write(CONF, 'enabled=1\ntarget_set=6\nallow_cdt_key7=1\n');
+  const result = f.backend('set_override', BOOT, '1', '2', '1');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /已关闭开机自动写入.*写入校验失败/);
+  assert.equal(fs.readFileSync(f.at(CONF), 'utf8'), 'enabled=0\ntarget_set=\n');
+  assert.equal(fs.existsSync(f.at(DATA + '/persistent/last-set')), false);
+});
+
+test('manual non-stock switch only retargets a currently enabled config with matching firmware and CDT checks', (t) => {
+  const f = fixture(t);
+  const readByte = mockSdam(f);
+  const hash = f.fingerprint();
+  assert.equal(f.backend('set_auto_restore', '1', '6', BOOT, hash).status, 0);
+  const apply = (target, previous) => {
+    const result = f.backend('set_override', BOOT, String(target), String(previous), '1', hash);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readByte(), (target << 4) | 0x89);
+    const reply = C.parseBackendOutput(result.stdout);
+    const config = C.parseAutoRestoreConfig(reply.blocks.AUTO_RESTORE_CONF);
+    assert.deepEqual(config, C.parseAutoRestoreConfig(fs.readFileSync(f.at(CONF), 'utf8')));
+    return [reply.values.AUTO_RESTORE_SYNC, config.targetSet, config.enabled];
+  };
+  assert.deepEqual(apply(3, 2), ['updated', 3, true]);
+  f.write(CDT, 'invalid');
+  assert.deepEqual(apply(4, 3), ['failed', 3, true]);
+  f.write(CDT, Buffer.alloc(1024));
+  f.write(PDP_CDB, 'changed');
+  const next = f.backend('set_override', BOOT, '5', '4', '1', f.fingerprint());
+  assert.match(next.stdout, /^AUTO_RESTORE_SYNC=failed$/m);
+  assert.match(fs.readFileSync(f.at(CONF), 'utf8'), /^target_set=3$/m);
+  f.write(PDP_CDB, 'Set table A');
+  assert.equal(f.backend('set_auto_restore', '0', '3').status, 0);
+  assert.deepEqual(apply(6, 5), [undefined, 3, false]);
+});
+
 test('invalid or conflicting debugfs index text does not reach the Set write node', (t) => {
   const f = fixture(t);
   const node = '/sys/kernel/debug/qcom_voltage_adj';
@@ -361,7 +432,7 @@ test('WebUI can read the first status of a new boot and cleans up a short chunk'
   assert.deepEqual(listTransfers(), []);
 });
 
-function webUiPage(tab = 'power', snapshot = { bootCpussIndex: 6, systemProbe: { qptRails: ['cpu-m'] } }) {
+function webUiPage(tab = 'power', snapshot = { bootCpussIndex: 6, bootSet: C.computeBootSetStatus({ firstSdamIndex: 6, scmiInferredIndex: 6 }), systemProbe: { qptRails: ['cpu-m', 'cpu-l'] } }) {
   const node = () => ({ textContent: '', classList: { toggle() {}, add() {}, remove() {} } });
   const nodes = new Map(['refreshBtn', 'modalBackdrop', 'modalContent', 'modalCancel', 'modalConfirm'].map((id) => [id, node()]));
   let redraws = 0;
@@ -421,11 +492,19 @@ test('WebUI can explicitly restage stock after false Set 1 readback, without cla
       window[cb](result.status, result.stdout, result.stderr);
     },
   };
+  // Android enabled Set 6 after the WebUI cached "off". No second disable call is needed.
+  assert.equal(page.state.autoRestore.enabled, false);
+  assert.equal(f.backend('set_auto_restore', '1', '6', BOOT, f.fingerprint()).status, 0);
   nodes.get('resetSet1Btn').onclick();
+  assert.match(nodes.get('modalContent').innerHTML, /先关闭开机自动写入/);
   assert.equal(calls.length, 0);
   await nodes.get('modalConfirm').onclick();
   assert.equal(page.state.error, null);
   assert.equal(calls.length, 1);
+  assert.equal(readByte(), 0x99);
+  assert.equal(page.state.autoRestore.enabled, false);
+  assert.equal(C.parseAutoRestoreConfig(fs.readFileSync(f.at(CONF), 'utf8')).enabled, false);
+  assert.equal(f.backend('auto_restore', '--recheck').status, 0);
   assert.equal(readByte(), 0x99);
   assert.equal(page.state.snapshot.pendingSetIndex, 1);
   assert.equal(page.state.snapshot.canSelectSet(1), false);
@@ -481,6 +560,50 @@ test('Set confirmation uses the SCMI reference when it disagrees with the boot S
   assert.doesNotMatch(html, /相对本次开机 Set 6/);
 });
 
+test('WebUI save button and actual handler reject unconfirmed, conflicting or tied labels without overwriting history', async () => {
+  const { page, nodes } = webUiPage();
+  const previous = { 1: { setId: 1, recordedAtMs: 123, avgCpuTotalMw: 400, sampleCount: 4, elapsedSec: 4 } };
+  page.state.savedPowerRecords = previous;
+  page.state.qptSession = C.summarizeQptSession(Array.from({ length: 3 }, () => ({
+    cpuMidMw: 180, cpuLargeMw: 120, cpuTotalMw: 300, gpuMw: null, nspMw: null, dtMs: 1000,
+  })));
+  const initial = nodes.get('qptSaveBtn').onclick;
+  for (const evidence of [
+    { firstSdamIndex: 1 },
+    { firstSdamIndex: 1, previousTargetIndex: 1, scmiInferredIndex: 6 },
+    { firstSdamIndex: 6, scmiInferredIndex: 1 },
+    { firstSdamIndex: 1, scmiAmbiguousAcrossDriftModels: true },
+    { firstSdamIndex: 6, scmiInferredIndex: 6, scmiUsedHint: true },
+    { firmwareIndex: 4, scmiInferredIndex: 1 },
+    { stagedThisBootIndex: 6 },
+  ]) {
+    const bootSet = C.computeBootSetStatus(evidence);
+    page.state.snapshot = { ...page.state.snapshot, bootSet, bootCpussIndex: bootSet.runningIndex };
+    page.render();
+    assert.equal(nodes.get('qptSaveBtn').disabled, true);
+    assert.match(nodes.get('qptSaveHint').textContent, /SCMI 未唯一确认/);
+    await initial(); // An already-bound or stale click must re-check the current snapshot.
+    assert.equal(page.state.savedPowerRecords, previous);
+  }
+  const bootSet = C.computeBootSetStatus({ firstSdamIndex: 6, scmiInferredIndex: 6, stagedThisBootIndex: 1 });
+  page.state.snapshot = { ...page.state.snapshot, bootSet, bootCpussIndex: 6 };
+  page.state.snapshot = { ...page.state.snapshot, cdtStatus: { key7Enabled: true } };
+  page.render();
+  assert.match(nodes.get('qptSaveHint').textContent, /CDT Key 7/);
+  await initial();
+  assert.equal(page.state.savedPowerRecords, previous);
+  page.state.snapshot = { ...page.state.snapshot, cdtStatus: { key7Enabled: false } };
+  page.state.error = 'stale';
+  await initial();
+  assert.equal(page.state.savedPowerRecords, previous);
+  page.state.error = null;
+  page.render();
+  assert.equal(nodes.get('qptSaveBtn').disabled, false);
+  await nodes.get('qptSaveBtn').onclick();
+  assert.equal(page.state.savedPowerRecords[6].avgCpuTotalMw, 300);
+  assert.equal(page.state.savedPowerRecords[1], previous[1]);
+});
+
 test('WebUI uses one spawn and updates QPT readings without replacing the controls', async () => {
   const { window, page, nodes, redraws } = webUiPage();
   const lease = DATA + '/qpt-web.ABC12345';
@@ -504,7 +627,7 @@ test('WebUI uses one spawn and updates QPT readings without replacing the contro
     assert.equal(calls.length, 2);
     assert.match(calls[1], /power_stream/);
     for (let i = 1; i <= 4; i++) {
-      child.stdout.emit('data', 'QPT_SAMPLE_NS=' + i * 1e9 + '\tQPT_RAIL=cpu-m:' + i * 200000);
+      child.stdout.emit('data', 'QPT_SAMPLE_NS=' + i * 1e9 + '\tQPT_RAIL=cpu-m:' + i * 200000 + '\tQPT_RAIL=cpu-l:' + i * 100000);
     }
     assert.equal(redraws(), 1);
     assert.equal(nodes.get('qptToggleBtn'), stopButton);

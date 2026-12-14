@@ -26,6 +26,8 @@ data class OverrideWriteResult(
     val sdamCpussIndex: Int,
     val sdamGlobalIndex: Int,
     val reg7151Hex: String?,
+    val autoRestoreConfig: AutoRestoreConfig,
+    val autoRestoreSync: String?,
 )
 
 /** Complete runtime snapshot returned by `voltset.sh status` and parsed in Kotlin. */

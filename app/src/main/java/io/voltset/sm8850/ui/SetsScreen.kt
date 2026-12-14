@@ -1439,6 +1439,11 @@ internal fun ApplySetConfirmDialog(
                     style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
                 )
 
+                Text(
+                    if (target.setId == 1) "将先关闭开机自动写入，再暂存 Set 1。重启后请核对实际档位。"
+                    else "如已开启开机自动写入，将在校验通过后同步目标档位。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 if (snapshot.pdpCdb == null) {
                     Text("未读到固件档位表，可恢复默认 CPU 档位 Set 1。", style = MaterialTheme.typography.bodySmall)
                 } else Surface(

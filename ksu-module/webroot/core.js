@@ -920,7 +920,7 @@
       }
       for (const hint of preferredHintSetIds || []) {
         if (contenders.some((c) => c.setId === hint)) {
-          return { setId: hint, summary: `${prefix}提示消歧(候选${ids}, err=${errStr}mV)` };
+          return { setId: hint, usedHint: true, summary: `${prefix}提示消歧(候选${ids}, err=${errStr}mV)` };
         }
       }
       const tiePrefix = pass2 ? 'Pass2平票' : '平票无法区分';
@@ -1076,6 +1076,7 @@
     scmiInferredIndex = null,
     scmiInferenceSummary = null,
     scmiAmbiguousAcrossDriftModels = false,
+    scmiUsedHint = false,
   }) {
     const stockResetToZeroAfterSet1 = previousTargetIndex === 1 && firstSdamIndex === 0;
     const rebootReadbackMismatch =
@@ -1131,6 +1132,10 @@
       scmiInferredIndex,
       scmiInferenceSummary,
       scmiAmbiguousAcrossDriftModels,
+      scmiUsedHint,
+      // A pending Set, SDAM readback or hint-resolved tie alone is not a benchmark label.
+      powerRecordSetIndex: Number.isInteger(runningIndex) && runningIndex >= 1 && runningIndex <= 7 &&
+        runningIndex === scmiInferredIndex && !scmiUsedHint && !scmiAmbiguousAcrossDriftModels ? runningIndex : null,
       stockResetToZeroAfterSet1,
       rebootReadbackMismatch,
       inferredFromScmi,
@@ -2284,6 +2289,7 @@
       scmiInferredIndex: scmiInference.setId,
       scmiInferenceSummary: scmiInference.summary,
       scmiAmbiguousAcrossDriftModels: Boolean(scmiInference.ambiguousAcrossDriftModels),
+      scmiUsedHint: Boolean(scmiInference.usedHint),
     });
     const activeBootSet =
       bootSet.runningIndex !== null && pdpCdb

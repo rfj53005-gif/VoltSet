@@ -157,11 +157,21 @@ internal class RootBackend(private val context: Context) {
                 globalIndex.toString(),
             ) + listOfNotNull(pdpCdbSha256?.takeIf { cpussIndex != 1 }),
         )
-        val kv = BackendOutput(output).values
+        val reply = BackendOutput(output)
+        val kv = reply.values
         check(kv["SDAM_CPUSS_IDX"] == cpussIndex.toString() && kv["SDAM_GLOBAL_IDX"] == globalIndex.toString()) {
             "写后读数与确认的 CPU / Global 档位不符，请刷新核对"
         }
+        val config = AutoRestoreParser.parseConfig(checkNotNull(reply.blocks["AUTO_RESTORE_CONF"]) {
+            "开机自动写入配置未确认，请刷新核对"
+        })
+        val sync = kv["AUTO_RESTORE_SYNC"]
+        check(cpussIndex != 1 || (sync == "disabled" && !config.enabled)) {
+            "未确认关闭开机自动写入，请刷新核对"
+        }
         return OverrideWriteResult(
+            autoRestoreConfig = config,
+            autoRestoreSync = sync,
             sdamCpussIndex = cpussIndex,
             sdamGlobalIndex = globalIndex,
             reg7151Hex = kv["REG_7151"]?.takeIf { it != "unavailable" },
@@ -425,6 +435,7 @@ internal class RootBackend(private val context: Context) {
             scmiInferredIndex = scmiInference.setId,
             scmiInferenceSummary = scmiInference.summary,
             scmiAmbiguousAcrossDriftModels = scmiInference.ambiguousAcrossDriftModels,
+            scmiUsedHint = scmiInference.usedHint,
         )
         val activeSet = bootSet.runningIndex?.let { id -> pdpCdb?.sets?.firstOrNull { it.setId == id } }
         val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)

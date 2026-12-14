@@ -212,6 +212,7 @@
       scmiInferredIndex: scmiInference.setId,
       scmiInferenceSummary: scmiInference.summary,
       scmiAmbiguousAcrossDriftModels: Boolean(scmiInference.ambiguousAcrossDriftModels),
+      scmiUsedHint: Boolean(scmiInference.usedHint),
     });
     const activeSet =
       updatedBootSet.runningIndex !== null && snap.pdpCdb
@@ -240,7 +241,7 @@
     } catch (_) {}
   }
 
-  async function saveAutoRestoreConfig(enabled, targetSet, quiet = false, allowCdtKey7 = false) {
+  async function saveAutoRestoreConfig(enabled, targetSet, allowCdtKey7 = false) {
     const cleanTarget = Number.isInteger(targetSet) && targetSet >= 2 && targetSet <= 7 ? targetSet : null;
     const snap = state.snapshot;
     const pdpCdbSha256 = enabled && snap ? snap.pdpCdbSha256 : null;
@@ -254,15 +255,13 @@
     await runBackendSmall(args);
     const cfg = { enabled, targetSet: cleanTarget, pdpCdbSha256, allowCdtKey7: effectiveAllowCdt };
     state.autoRestore = cfg;
-    if (!quiet) {
-      showToast(
-        cfg.enabled && cfg.allowCdtKey7
-          ? `已高风险开启开机自动写入（含 CDT Key 7）：每次开机写入 Set ${cfg.targetSet}`
-          : cfg.enabled
-          ? `已开启开机自动写入：每次开机写入 Set ${cfg.targetSet}`
-          : '已关闭开机自动写入'
-      );
-    }
+    showToast(
+      cfg.enabled && cfg.allowCdtKey7
+        ? `已高风险开启开机自动写入（含 CDT Key 7）：每次开机写入 Set ${cfg.targetSet}`
+        : cfg.enabled
+        ? `已开启开机自动写入：每次开机写入 Set ${cfg.targetSet}`
+        : '已关闭开机自动写入'
+    );
   }
 
   async function refresh() {
@@ -465,20 +464,30 @@
     updateQptDisplay();
   }
 
-  async function saveCurrentPowerRecord() {
-    const snap = state.snapshot;
-    const setId = snap ? snap.bootCpussIndex : null;
+  function powerRecordSetIndex() {
+    if (state.loading || state.busyAction || state.error || state.snapshot?.cdtStatus?.key7Enabled) return null;
+    return state.snapshot?.bootSet?.powerRecordSetIndex ?? null;
+  }
+
+  function powerRecordHint() {
+    if (state.loading || state.busyAction || state.error || !state.snapshot) return '设备状态未确认，请刷新后再记录';
+    if (state.snapshot.cdtStatus?.key7Enabled) return 'CDT Key 7 已开启，SCMI 无法核对档位，仅显示功耗';
+    return powerRecordSetIndex() ? '至少需要 3 个中核和大核功耗都有效的采样区间' : 'SCMI 未唯一确认当前档位，仅显示功耗，不写入历史';
+  }
+
+  function currentPowerRecord(recordedAtMs) {
+    const id = powerRecordSetIndex();
     const stats = state.qptSession;
-    if (!setId || !stats) {
-      showToast('请先开启功耗监测并确认当前开机 Set 档位');
+    return id && stats && stats.sampleCount >= 3 ? C.buildSavedPowerRecord(id, stats, recordedAtMs) : null;
+  }
+
+  async function saveCurrentPowerRecord() {
+    const rec = currentPowerRecord(Date.now());
+    if (!rec) {
+      showToast(powerRecordHint());
       return;
     }
-    if (stats.sampleCount < 3) {
-      showToast('请至少连续采样 3 次后再保存');
-      return;
-    }
-    const rec = C.buildSavedPowerRecord(setId, stats, Date.now());
-    if (!rec) return;
+    const setId = rec.setId;
     const next = { ...state.savedPowerRecords, [setId]: rec };
     await persistSavedPowerRecords(next);
     showToast(`已记录 Set ${setId} CPU 均功耗：${rec.avgCpuTotalMw} mW`);
@@ -554,6 +563,7 @@
     modal.innerHTML = `
       <div class="title-md">确认写入 Set ${setId}</div>
       <div class="tnum">CPU 目标为 Set ${setId}，Global 保持 ${globalIdx}。SDAM2 0x7151 将从 ${esc(currentHex)} 变为 ${esc(targetHex)}。</div>
+      <div>${setId === 1 ? '将先关闭开机自动写入，再暂存 Set 1。重启后请核对实际档位。' : '如已开启开机自动写入，将在校验通过后同步目标档位。'}</div>
       ${rules}
       ${renderSetSwitchPreview(est, snap)}
       ${warnHtml}
@@ -588,9 +598,14 @@
       ];
       if (targetSetId !== 1 && snap.pdpCdbSha256) args.push(snap.pdpCdbSha256);
       const out = await runBackendSmall(args);
-      const kv = C.parseBackendOutput(out).values;
+      const { values: kv, blocks } = C.parseBackendOutput(out);
       if (kv.SDAM_CPUSS_IDX !== String(targetSetId) || kv.SDAM_GLOBAL_IDX !== String(snap.sdamGlobalIndex)) {
         throw new Error('写后读数与确认的 CPU / Global 档位不符，请刷新核对');
+      }
+      if (blocks.AUTO_RESTORE_CONF === undefined) throw new Error('开机自动写入配置未确认，请刷新核对');
+      const config = C.parseAutoRestoreConfig(blocks.AUTO_RESTORE_CONF);
+      if (targetSetId === 1 && (kv.AUTO_RESTORE_SYNC !== 'disabled' || config.enabled)) {
+        throw new Error('未确认关闭开机自动写入，请刷新核对');
       }
       const newCpuss = targetSetId;
       const newGlobal = snap.sdamGlobalIndex;
@@ -605,6 +620,7 @@
           scmiInferredIndex: snap.bootSet.scmiInferredIndex ?? null,
           scmiInferenceSummary: snap.bootSet.scmiInferenceSummary ?? null,
           scmiAmbiguousAcrossDriftModels: snap.bootSet.scmiAmbiguousAcrossDriftModels,
+          scmiUsedHint: snap.bootSet.scmiUsedHint,
         }),
         sdamCpussIndex: newCpuss,
         sdamGlobalIndex: newGlobal,
@@ -612,24 +628,11 @@
       };
       updated.compatibility = C.evaluateCompatibility(updated);
       state.snapshot = C.enrichSnapshotHelpers(updated);
-      let syncNote = '';
-      if (newCpuss === 1 && state.autoRestore.enabled) {
-        try {
-          await saveAutoRestoreConfig(false, state.autoRestore.targetSet, true);
-          syncNote = '（已同时关闭开机自动写入）';
-        } catch (error) {
-          syncNote = `；关闭开机自动写入失败：${error.message}。请核对开机配置。`;
-        }
-      } else if (newCpuss >= 2 && newCpuss <= 7 && state.autoRestore.enabled &&
-          state.autoRestore.targetSet !== newCpuss &&
-          state.autoRestore.pdpCdbSha256 && state.autoRestore.pdpCdbSha256 === snap.pdpCdbSha256) {
-        try {
-          await saveAutoRestoreConfig(true, newCpuss, true, Boolean(state.autoRestore.allowCdtKey7));
-          syncNote = `（开机自动写入已同步为 Set ${newCpuss}）`;
-        } catch (error) {
-          syncNote = `；同步开机目标失败：${error.message}。请核对开机配置。`;
-        }
-      }
+      // Use the backend's locked result. Never replay a stale enabled flag after a restore.
+      state.autoRestore = config;
+      const syncNote = kv.AUTO_RESTORE_SYNC === 'disabled' ? '（已同时关闭开机自动写入）'
+        : kv.AUTO_RESTORE_SYNC === 'updated' ? `（开机自动写入已同步为 Set ${newCpuss}）`
+        : kv.AUTO_RESTORE_SYNC === 'failed' ? '；未能同步开机目标，请核对开机配置。' : '';
       showToast((state.snapshot.pendingReboot ? `已写入 Set ${newCpuss}，下次开机核对` : `SDAM 已读回 Set ${newCpuss}`) + syncNote);
     } catch (e) {
       state.error = e.message || '写入结果未确认，请刷新核对';
@@ -1119,7 +1122,7 @@
 
     const instant = state.qptInstant;
     const session = state.qptSession;
-    const bootSetId = state.snapshot?.bootCpussIndex;
+    const bootSetId = powerRecordSetIndex();
     const available = state.snapshot?.systemProbe?.qptRails?.length > 0;
     const monitoring = state.qptMonitoring;
     const stopping = Boolean(qptTask && !monitoring);
@@ -1193,7 +1196,9 @@
         `本轮均值：CPU 合计 ${formatMw(session.avgCpuTotalMw)}（中核 ${formatMw(session.avgCpuMidMw)} / 大核 ${formatMw(
           session.avgCpuLargeMw
         )}） · GPU ${formatMw(session.avgGpuMw)}`);
-      get('qptSaveBtn').disabled = !bootSetId || session.sampleCount < 3;
+      const canSavePower = currentPowerRecord(0) !== null;
+      get('qptSaveBtn').disabled = !canSavePower;
+      writeText('qptSaveHint', canSavePower ? '' : powerRecordHint());
       writeText('qptSaveBtn', bootSetId ? `记录为 Set ${bootSetId} 均功耗` : '档位待确认');
     }
   }
@@ -1291,6 +1296,7 @@
         <div id="qptStats" hidden>
           <div class="subbox">
             <div class="tnum" style="font-size:13px;font-weight:600" id="qptAverage"></div>
+            <div class="muted" id="qptSaveHint"></div>
             <div class="row-between" style="margin-top:6px">
               <button type="button" class="ghost" id="qptResetBtn">重置统计</button>
               <button type="button" id="qptSaveBtn" disabled></button>
@@ -1676,7 +1682,7 @@
         render();
         try {
           const cdtRisk = Boolean((state.snapshot && state.snapshot.cdtStatus && state.snapshot.cdtStatus.key7Enabled) || state.autoRestore.allowCdtKey7);
-          await saveAutoRestoreConfig(true, chosen, false, cdtRisk);
+          await saveAutoRestoreConfig(true, chosen, cdtRisk);
         } catch (e) {
           showToast(e.message || '保存配置失败');
         } finally {
@@ -1711,7 +1717,7 @@
             state.busyAction = '正在高风险开启开机自动写入…';
             render();
             try {
-              await saveAutoRestoreConfig(true, target, false, true);
+              await saveAutoRestoreConfig(true, target, true);
             } catch (e) {
               showToast(e.message || '更新开机自动写失败');
             } finally {
@@ -1724,7 +1730,7 @@
         state.busyAction = nextEnabled ? '正在开启开机自动写入…' : '正在关闭开机自动写入…';
         render();
         try {
-          await saveAutoRestoreConfig(nextEnabled, target, false, false);
+          await saveAutoRestoreConfig(nextEnabled, target);
         } catch (e) {
           showToast(e.message || '更新开机自动写失败');
         } finally {

@@ -9,6 +9,7 @@ data class BootSetStatus(
     val scmiInferredIndex: Int? = null,
     val scmiInferenceSummary: String? = null,
     val scmiAmbiguousAcrossDriftModels: Boolean = false,
+    val scmiUsedHint: Boolean = false,
 ) {
     /** Firmware cleared SDAM2 to 0 on reboot right after the user explicitly restored Set 1. */
     val stockResetToZeroAfterSet1: Boolean
@@ -42,6 +43,12 @@ data class BootSetStatus(
         get() = firmwareIndex
             ?: sdamConfirmedIndex
             ?: scmiInferredIndex?.takeIf { it in 1..7 }
+
+    /** A pending Set, SDAM readback or a hint-resolved tie alone is not a benchmark label. */
+    val powerRecordSetIndex: Int?
+        get() = runningIndex?.takeIf {
+            it in 1..7 && it == scmiInferredIndex && !scmiUsedHint && !scmiAmbiguousAcrossDriftModels
+        }
 
     /** Use the SCMI inference when it is the only evidence or differs from the SDAM-based Set. */
     internal val scmiSwitchReferenceIndex: Int?

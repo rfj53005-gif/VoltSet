@@ -152,9 +152,14 @@ boot_file=/proc/sys/kernel/random/boot_id
 work=
 owned_scmi=
 transient_debugfs=0
+stock_auto_disabled=0
 
 die() {
-    printf 'ERROR %s\n' "$*" >&2
+    if [ "$stock_auto_disabled" = 1 ]; then
+        printf 'ERROR 已关闭开机自动写入，Set 1 暂存结果未确认，请刷新核对：%s\n' "$*" >&2
+    else
+        printf 'ERROR %s\n' "$*" >&2
+    fi
     exit 1
 }
 
@@ -1073,6 +1078,23 @@ emit_system_probe() {
 }
 
 
+# Called under the same lock as auto_restore, after checking live CPU/Global.
+# Disarm first: a failed or interrupted Set 1 write must never re-arm the old target.
+prepare_override() {
+    local confirmed
+    if [ ! -f "$session/boot-cpuss-idx" ]; then
+        printf '%s\n' "$cpuss_idx" > "$session/boot-cpuss-idx" || die "无法保存开机档位记录"
+    fi
+    printf '%s %s\n' "$boot" "$1" > "$work/last-set" || die "无法创建档位记录"
+    if [ "$action" = set_override ] && [ "$1" = 1 ]; then
+        if ! write_auto_restore_config 0 "" "" 0 || ! confirmed=$(cat "$auto_conf") ||
+            [ "$confirmed" != "$(printf 'enabled=0\ntarget_set=')" ]; then
+            die "关闭开机自动写入未确认，未写入 Set 1。请先核对开机配置"
+        fi
+        stock_auto_disabled=1
+    fi
+}
+
 write_override() {
     local target_cpuss=$1 expected_cpuss=$2 target_global=$3 dec
     if [ -n "$adj_dir" ]; then
@@ -1080,10 +1102,7 @@ write_override() {
         [ -r "$adj_dir/get_overrides" ] || die "缺少 qcom_voltage_adj/get_overrides 节点"
 
         verify_overrides "$adj_dir/get_overrides" "$expected_cpuss" "$target_global"
-        if [ ! -f "$session/boot-cpuss-idx" ]; then
-            printf '%s\n' "$cpuss_idx" > "$session/boot-cpuss-idx"
-        fi
-        printf '%s %s\n' "$boot" "$target_cpuss" > "$work/last-set" || die "无法创建档位记录"
+        prepare_override "$target_cpuss"
 
         dec=$(( (target_cpuss << 4) | target_global ))
         printf '%s\n' "$dec" > "$adj_dir/set_overrides" || die "写入 set_overrides 失败"
@@ -1103,10 +1122,7 @@ write_override() {
     elif [ -n "$sdam_nvmem_path" ] && [ -r "$sdam_nvmem_path" ] && [ -w "$sdam_nvmem_path" ]; then
         read_sdam2_nvmem_overrides "$sdam_nvmem_path" || die "未找到 debugfs，且 $sdam_nvmem_path 当前 0x7151 状态未通过安全校验"
         [ "$cpuss_idx:$global_idx" = "$expected_cpuss:$target_global" ] || die "SDAM 档位已变化，请刷新后重新确认"
-        if [ ! -f "$session/boot-cpuss-idx" ]; then
-            printf '%s\n' "$cpuss_idx" > "$session/boot-cpuss-idx"
-        fi
-        printf '%s %s\n' "$boot" "$target_cpuss" > "$work/last-set" || die "无法创建档位记录"
+        prepare_override "$target_cpuss"
 
         write_sdam2_nvmem_overrides "$sdam_nvmem_path" "$target_cpuss" "$target_global" || die "写入 $sdam_nvmem_path (0x7151) 失败"
 
@@ -1128,13 +1144,14 @@ write_override() {
 
 write_auto_restore_config() {
     local enabled=$1 target=$2 hash=$3 allow_cdt=${4:-0} tmp="$work/auto-restore.conf"
+    [ ! -d "$auto_conf" ] || return 1
     {
-        printf 'enabled=%s\ntarget_set=%s\n' "$enabled" "$target"
+        printf 'enabled=%s\ntarget_set=%s\n' "$enabled" "$target" || return 1
         if [ -n "$hash" ]; then
-            printf 'pdp_cdb_sha256=%s\n' "$hash"
+            printf 'pdp_cdb_sha256=%s\n' "$hash" || return 1
         fi
         if [ "$enabled" = 1 ] && [ "$allow_cdt" = 1 ]; then
-            printf 'allow_cdt_key7=1\n'
+            printf 'allow_cdt_key7=1\n' || return 1
         fi
     } > "$tmp" && mv -f "$tmp" "$auto_conf"
 }
@@ -1179,13 +1196,9 @@ write_auto_restore_status() {
     } > "$tmp" && mv -f "$tmp" "$auto_status"
 }
 
-restore_on_boot() {
-    local dry_run=0 recheck=0 already_ran=0 prev_action= enabled=0 target_set= saved_hash= allow_cdt=0 k v reason pf key7 current err obs_label cdt_note=
-    case "${1:-}" in
-        --dry-run) dry_run=1 ;;
-        --recheck) recheck=1 ;;
-    esac
-    [ -r "$auto_conf" ] || return 0
+# The caller supplies local enabled, target_set, saved_hash and allow_cdt.
+read_auto_restore_fields() {
+    local k v
     while IFS='=' read -r k v || [ -n "$k$v" ]; do
         case "$k" in
             enabled) enabled=$v ;;
@@ -1194,6 +1207,48 @@ restore_on_boot() {
             allow_cdt_key7) [ "$v" != 1 ] || allow_cdt=1 ;;
         esac
     done < "$auto_conf"
+}
+
+emit_auto_restore_config() {
+    printf 'AUTO_RESTORE_CONF_BEGIN\n'
+    if [ -f "$auto_conf" ]; then
+        awk '1' "$auto_conf" || die "读取开机自动写入配置失败"
+    fi
+    printf 'AUTO_RESTORE_CONF_END\n'
+}
+
+# Never let a client's cached enabled flag re-enable a disabled config. A manual
+# non-stock switch may only retarget a currently armed, matching configuration.
+sync_manual_auto_restore() {
+    local requested=$1 hash=$2 enabled=0 target_set= saved_hash= allow_cdt=0
+    if [ "$requested" = 1 ]; then
+        [ "$stock_auto_disabled" = 1 ] || die "未确认关闭开机自动写入，请刷新核对"
+        printf 'AUTO_RESTORE_SYNC=disabled\n'
+        return
+    fi
+    [ -f "$auto_conf" ] && [ -r "$auto_conf" ] || return 0
+    read_auto_restore_fields
+    [ "$enabled" = 1 ] && [ "$target_set" != "$requested" ] || return 0
+    case "$target_set" in [2-7]) ;; *) return 0 ;; esac
+    if [ -n "$hash" ] && [ "$hash" = "$saved_hash" ]; then
+        set -- 1 "$requested" "$boot" "$hash"
+        if [ "$allow_cdt" = 1 ]; then set -- "$@" allow_cdt; fi
+        if (set_auto_restore "$@") 2>/dev/null; then
+            printf 'AUTO_RESTORE_SYNC=updated\n'
+            return
+        fi
+    fi
+    printf 'AUTO_RESTORE_SYNC=failed\n'
+}
+
+restore_on_boot() {
+    local dry_run=0 recheck=0 already_ran=0 prev_action= enabled=0 target_set= saved_hash= allow_cdt=0 reason pf key7 current err obs_label cdt_note=
+    case "${1:-}" in
+        --dry-run) dry_run=1 ;;
+        --recheck) recheck=1 ;;
+    esac
+    [ -r "$auto_conf" ] || return 0
+    read_auto_restore_fields
     [ "$enabled" = 1 ] || return 0
     case "$target_set" in [2-7]) ;; *) return 0 ;; esac
     if [ "$dry_run" = 0 ] && [ -r "$auto_status" ] && grep -qx "boot_id=$boot" "$auto_status"; then
@@ -1553,11 +1608,7 @@ case "$action" in
         else
             printf 'KSU_MODULE_INSTALLED=0\n'
         fi
-        if [ -r "$auto_conf" ]; then
-            printf 'AUTO_RESTORE_CONF_BEGIN\n'
-            awk '1' "$auto_conf"
-            printf 'AUTO_RESTORE_CONF_END\n'
-        fi
+        emit_auto_restore_config
         if [ -r "$auto_status" ]; then
             printf 'AUTO_RESTORE_STATUS_BEGIN\n'
             awk '1' "$auto_status"
@@ -1588,6 +1639,8 @@ case "$action" in
         discover_sdam2_nvmem
         find_adj_pair || true
         write_override "$target_cpuss" "$expected_cpuss" "$target_global"
+        sync_manual_auto_restore "$target_cpuss" "${5:-}"
+        emit_auto_restore_config
         ;;
 
     save_baseline)

@@ -198,6 +198,10 @@ test('inferRunningSetFromScmi matches golden & fallback profiles, breaks ties by
   assert.equal(C.inferRunningSetFromScmi(tiedSets, liveSet2, snap.baselinePoints, tiedEstimates, stockCdt, [2]), 2);
   assert.equal(C.inferRunningSetFromScmi(tiedSets, liveSet2, snap.baselinePoints, tiedEstimates, stockCdt, [4]), 4);
 
+  const hinted = C.inferRunningSetDetailed(tiedSets, liveSet2, snap.baselinePoints, tiedEstimates, stockCdt, [2]);
+  assert.equal(hinted.usedHint, true);
+  assert.equal(C.computeBootSetStatus({ firstSdamIndex: 2, scmiInferredIndex: hinted.setId, scmiUsedHint: hinted.usedHint }).powerRecordSetIndex, null);
+
   // CDT Key 7 active or corrupt CDT must refuse inference.
   assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, snap.setEstimates, sltCdt), null);
   assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, snap.setEstimates, corruptCdt), null);

@@ -54,6 +54,10 @@ class ScmiInferenceAmbiguityTest {
             )
 
             assertEquals(3, infer(3, 0).setId)
+            assertFalse(infer(3, 0).usedHint)
+            val tied = infer(3, 0, listOf(3), listOf(sets[0], sets[0].copy(setId = 4)))
+            assertEquals(3, tied.setId)
+            assertTrue(tied.usedHint)
             assertEquals(5, infer(5, 0).setId)
             assertEquals(5, infer(5, 4, profiles = listOf(sets[1])).setId)
             for (hints in listOf(emptyList(), listOf(3), listOf(5))) {
