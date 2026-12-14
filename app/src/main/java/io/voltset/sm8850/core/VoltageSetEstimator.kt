@@ -167,18 +167,21 @@ object VoltageSetEstimator {
     }
 
     /** Result of SCMI running-Set inference with a concise diagnostic summary for reports. */
-    data class ScmiInferenceResult(val setId: Int?, val summary: String)
+    data class ScmiInferenceResult(
+        val setId: Int?,
+        val summary: String,
+        val ambiguousAcrossDriftModels: Boolean = false,
+    )
 
     /**
      * Infers the actively running OEM Set (1..7) by comparing live SCMI voltages against the
      * device's Set 1 stock baseline and each Set's predicted CX profile.
      *
      * Uses two passes:
-     * 1. Exact zero-drift match against the baseline (`drift = 0`). Returns immediately whenever
-     *    any Set satisfies Pass 1 (avoiding false-positive drift absorption on exact ties).
-     * 2. Bounded single-step (±4 mV) per-cluster CPRH cold-boot drift compensation when Pass 1
-     *    matches nothing, still requiring strict post-shift alignment so unaligned/arbitrary curves
-     *    are rejected.
+     * 1. Match against the baseline without compensating for drift.
+     * 2. Check bounded single-step (±4 mV) per-cluster CPRH cold-boot drift with strict post-shift
+     *    alignment. Keep the unshifted result unless a different Set with genuine drift fits at
+     *    least as well on the same full set of bins; report that overlap as ambiguous.
      *
      * Safety boundaries:
      * - Refuses inference when CDT Key 7 is active or CDT status is unverified (CDT shifts SCMI).
@@ -240,6 +243,7 @@ object VoltageSetEstimator {
             val meanErr: Double,
             val driftPenalty: Int,
             val maxErr: Int,
+            val pointCount: Int,
             val driftLabel: String = "",
         )
         data class UnshiftedFit(val setId: Int, val meanErr: Double, val maxErr: Int)
@@ -292,19 +296,19 @@ object VoltageSetEstimator {
                 return ScmiInferenceResult(best.setId, "$prefix(err=${errStr}mV)")
             }
             val ids = contenders.joinToString("/") { it.setId.toString() }
+            if (contenders.all { it.isNoOp }) {
+                return ScmiInferenceResult(null, "${prefix}无偏移候选无法区分(候选${ids}, err=${errStr}mV)")
+            }
             for (hint in preferredHintSetIds) {
                 if (contenders.any { it.setId == hint }) {
                     return ScmiInferenceResult(hint, "${prefix}提示消歧(候选${ids}, err=${errStr}mV)")
                 }
             }
-            if (contenders.all { it.isNoOp } && contenders.any { it.setId == 1 }) {
-                return ScmiInferenceResult(1, "${prefix}默认(候选${ids})")
-            }
             val tiePrefix = if (pass2) "Pass2平票" else "平票无法区分"
             return ScmiInferenceResult(null, "$tiePrefix(候选${ids}, err=${errStr}mV)")
         }
 
-        // Pass 1: exact zero-drift match. Return immediately if any Set qualifies.
+        // Pass 1: collect candidates that fit without a boot-time drift.
         val pass1Accepted = mutableListOf<Candidate>()
         var closestUnshifted: UnshiftedFit? = null
         for (item in prepared) {
@@ -344,10 +348,11 @@ object VoltageSetEstimator {
                     meanErr = meanErr,
                     driftPenalty = 0,
                     maxErr = maxErr,
+                    pointCount = item.residuals.size,
                 )
             }
         }
-        resolveContenders(pass1Accepted, pass2 = false)?.let { return it }
+        val pass1Result = resolveContenders(pass1Accepted, pass2 = false)
 
         // Pass 2: bounded single-step (±4 mV) per-cluster CPRH cold-boot drift compensation.
         val pass2Accepted = mutableListOf<Candidate>()
@@ -404,10 +409,34 @@ object VoltageSetEstimator {
                     meanErr = shiftedMeanErr,
                     driftPenalty = driftPenalty,
                     maxErr = maxErr,
+                    pointCount = item.residuals.size,
                     driftLabel = driftLabel,
                 )
             }
         }
+        if (pass1Result != null) {
+            // Don't turn a competing physical explanation into a confirmed Set. A
+            // partially covered profile is not comparable to a full live fingerprint.
+            val bestUnshifted = pass1Accepted.first()
+            val unshifted = pass1Accepted.filter { it.meanErr <= bestUnshifted.meanErr + 0.5 }
+            if (unshifted.all { it.pointCount == comparableLive.size }) {
+                val unshiftedIds = unshifted.map { it.setId }.toSet()
+                val competingDrift = pass2Accepted.filter {
+                    it.pointCount == comparableLive.size && it.driftPenalty > 0 &&
+                        it.meanErr <= bestUnshifted.meanErr && it.setId !in unshiftedIds
+                }.sortedBy { it.setId }
+                if (competingDrift.isNotEmpty()) {
+                    val shifted = competingDrift.joinToString("/") { "${it.setId}[${it.driftLabel}]" }
+                    return ScmiInferenceResult(
+                        null,
+                        "SCMI无法区分(无漂移候选${unshiftedIds.joinToString("/")}, 漂移候选$shifted)",
+                        ambiguousAcrossDriftModels = true,
+                    )
+                }
+            }
+            return pass1Result
+        }
+
         resolveContenders(pass2Accepted, pass2 = true)?.let { return it }
 
         val closest = closestUnshifted!!

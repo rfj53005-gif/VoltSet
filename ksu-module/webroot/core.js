@@ -188,25 +188,31 @@
     return 'UNKNOWN';
   }
 
-  function parseRecords(blob) {
+  function parseRecords(blob, label) {
     const out = [];
     let pos = 0;
     while (pos + PDP_CDB_RECORD_SIZE <= blob.length) {
       const setId = u32Le(blob, pos);
       if (setId === 0) break;
+      if (setId > 0x7fffffff) throw new Error(`${label} OEM Set 编号无法识别（偏移 ${pos}）`);
       const rawModeCode = blob[pos + 4] & 0xff;
+      const mode = adjustModeFromCode(rawModeCode);
+      if (mode === 'UNKNOWN') throw new Error(`${label} OEM Set 条目模式无法识别（偏移 ${pos}，mode=${rawModeCode}）`);
       const value = u32Le(blob, pos + 5);
       const cxMv = i16Le(blob, pos + 9);
       const mxMv = i16Le(blob, pos + 11);
       out.push({
         setId,
-        mode: adjustModeFromCode(rawModeCode),
+        mode,
         rawModeCode,
         value,
         cxMv,
         mxMv,
       });
       pos += PDP_CDB_RECORD_SIZE;
+    }
+    if (!out.length || blob.subarray(pos).some((v) => v !== 0)) {
+      throw new Error(`${label} OEM Set 表为空或包含无法识别的记录尾部`);
     }
     return out;
   }
@@ -280,19 +286,18 @@
   function parsePdpCdb(bytes) {
     const doc = parseCfdb(bytes, 'pdp_cdb', 4096);
     let overrideSetId = null;
-    let clus0Blob = null;
-    let clus1Blob = null;
     for (const entry of doc.entries) {
-      if (entry.hash === HASH_OVERRIDE && entry.type === 0) {
-        overrideSetId = entry.valueOrOffset;
-      } else if (entry.hash === HASH_CLUS0 && entry.type === 2) {
-        clus0Blob = doc.sliceBlob(entry);
-      } else if (entry.hash === HASH_CLUS1 && entry.type === 2) {
-        clus1Blob = doc.sliceBlob(entry);
-      }
+      if (entry.hash === HASH_OVERRIDE && entry.type === 0) overrideSetId = entry.valueOrOffset;
     }
-    const clus0Records = clus0Blob ? parseRecords(clus0Blob) : [];
-    const clus1Records = clus1Blob ? parseRecords(clus1Blob) : [];
+    function readCluster(hash, label) {
+      const entries = doc.entries.filter((e) => e.hash === hash);
+      if (entries.length !== 1 || entries[0].type !== 2) {
+        throw new Error(`${label} OEM Set 表缺失或布局未识别`);
+      }
+      return parseRecords(doc.sliceBlob(entries[0]), label);
+    }
+    const clus0Records = readCluster(HASH_CLUS0, 'PDP0');
+    const clus1Records = readCluster(HASH_CLUS1, 'PDP1');
     const idSet = new Set([1, 2, 3, 4, 5, 6, 7]);
     for (const r of clus0Records) if (r.setId > 0) idSet.add(r.setId);
     for (const r of clus1Records) if (r.setId > 0) idSet.add(r.setId);
@@ -910,19 +915,19 @@
         return { setId: best.setId, summary: `${prefix}(err=${errStr}mV)` };
       }
       const ids = contenders.map((c) => c.setId).join('/');
+      if (contenders.every((c) => c.isNoOp)) {
+        return { setId: null, summary: `${prefix}无偏移候选无法区分(候选${ids}, err=${errStr}mV)` };
+      }
       for (const hint of preferredHintSetIds || []) {
         if (contenders.some((c) => c.setId === hint)) {
           return { setId: hint, summary: `${prefix}提示消歧(候选${ids}, err=${errStr}mV)` };
         }
       }
-      if (contenders.every((c) => c.isNoOp) && contenders.some((c) => c.setId === 1)) {
-        return { setId: 1, summary: `${prefix}默认(候选${ids})` };
-      }
       const tiePrefix = pass2 ? 'Pass2平票' : '平票无法区分';
       return { setId: null, summary: `${tiePrefix}(候选${ids}, err=${errStr}mV)` };
     }
 
-    // Pass 1: exact zero-drift match. Return immediately if any Set qualifies.
+    // Pass 1: collect candidates that fit without a boot-time drift.
     const pass1Accepted = [];
     let closestUnshifted = null;
     for (const item of prepared) {
@@ -962,11 +967,11 @@
           driftPenalty: 0,
           maxErr,
           driftLabel: '',
+          pointCount: count,
         });
       }
     }
     const pass1Res = resolveContenders(pass1Accepted, false);
-    if (pass1Res) return pass1Res;
 
     // Pass 2: bounded single-step (±4 mV) per-cluster CPRH cold-boot drift compensation.
     const pass2Accepted = [];
@@ -1026,9 +1031,33 @@
           driftPenalty,
           maxErr,
           driftLabel,
+          pointCount: count,
         });
       }
     }
+    if (pass1Res) {
+      // Don't turn a competing physical explanation into a confirmed Set. Compare
+      // only fits using every live bin; partial profiles can hide mismatches.
+      const bestUnshifted = pass1Accepted[0];
+      const unshifted = pass1Accepted.filter((c) => c.meanErr <= bestUnshifted.meanErr + 0.5);
+      if (unshifted.every((c) => c.pointCount === comparableLive.length)) {
+        const unshiftedIds = new Set(unshifted.map((c) => c.setId));
+        const competingDrift = pass2Accepted.filter((c) =>
+          c.pointCount === comparableLive.length && c.driftPenalty > 0 &&
+          c.meanErr <= bestUnshifted.meanErr && !unshiftedIds.has(c.setId)
+        ).sort((a, b) => a.setId - b.setId);
+        if (competingDrift.length) {
+          const shifted = competingDrift.map((c) => `${c.setId}[${c.driftLabel}]`).join('/');
+          return {
+            setId: null,
+            summary: `SCMI无法区分(无漂移候选${[...unshiftedIds].join('/')}, 漂移候选${shifted})`,
+            ambiguousAcrossDriftModels: true,
+          };
+        }
+      }
+      return pass1Res;
+    }
+
     const pass2Res = resolveContenders(pass2Accepted, true);
     if (pass2Res) return pass2Res;
 
@@ -1046,6 +1075,7 @@
     firmwareIndex = null,
     scmiInferredIndex = null,
     scmiInferenceSummary = null,
+    scmiAmbiguousAcrossDriftModels = false,
   }) {
     const stockResetToZeroAfterSet1 = previousTargetIndex === 1 && firstSdamIndex === 0;
     const rebootReadbackMismatch =
@@ -1100,6 +1130,7 @@
       firmwareIndex,
       scmiInferredIndex,
       scmiInferenceSummary,
+      scmiAmbiguousAcrossDriftModels,
       stockResetToZeroAfterSet1,
       rebootReadbackMismatch,
       inferredFromScmi,
@@ -1112,13 +1143,24 @@
   }
 
   // ---- QPT Power Monitor ----
+  function parseRailVoltage(value) {
+    const colon = value.indexOf(':');
+    if (colon <= 0) return null;
+    const validMv = Number.parseInt(value.slice(0, colon).trim(), 10);
+    const setMv = Number.parseInt(value.slice(colon + 1).trim(), 10);
+    if (!Number.isFinite(validMv) || !Number.isFinite(setMv)) return null;
+    if (setMv < 300 || setMv > 1500) return null;
+    if (validMv !== 0 && (validMv < 300 || validMv > 1500)) return null;
+    return { validMv, setMv };
+  }
+
   function parseQptStreamFrame(line) {
     const match = /^QPT_SAMPLE_NS=([0-9]+)\t/.exec(line);
     if (!match) return null;
     const timestampNs = Number(match[1]);
     if (!Number.isFinite(timestampNs) || timestampNs <= 0) return null;
     const sample = parseQptSample(line.slice(match[0].length).replace(/\t/g, '\n'), timestampNs);
-    return Object.keys(sample.energyUjByRail).length ? sample : null;
+    return (Object.keys(sample.energyUjByRail).length || sample.voltages) ? sample : null;
   }
 
   function parseQptSample(output, timestampNs) {
@@ -1128,6 +1170,8 @@
     let cpu1FreqKhz = 0;
     let gpuFreqHz = 0;
     let cpuTempC = null;
+    const voltMap = {};
+    let coreStatuses = [];
     for (const rawLine of String(output || '').split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line) continue;
@@ -1157,9 +1201,36 @@
       } else if (key === 'TEMP_CPU_MC') {
         const mc = Number(value);
         if (Number.isFinite(mc) && mc >= 1000 && mc <= 130000) cpuTempC = mc / 1000.0;
+      } else if (key === 'VOLT_APC0_MV') {
+        const v = parseRailVoltage(value); if (v) voltMap.apc0 = v;
+      } else if (key === 'VOLT_APC1_MV') {
+        const v = parseRailVoltage(value); if (v) voltMap.apc1 = v;
+      } else if (key === 'VOLT_AMX0_MV') {
+        const v = parseRailVoltage(value); if (v) voltMap.amx0 = v;
+      } else if (key === 'VOLT_AMX1_MV') {
+        const v = parseRailVoltage(value); if (v) voltMap.amx1 = v;
+      } else if (key === 'VOLT_GFX_MV') {
+        const v = parseRailVoltage(value); if (v) voltMap.gfx = v;
+      } else if (key === 'VOLT_CX_MV') {
+        const v = parseRailVoltage(value); if (v) voltMap.cx = v;
+      } else if (key === 'VOLT_MX_MV') {
+        const v = parseRailVoltage(value); if (v) voltMap.mx = v;
+      } else if (key === 'CPU_CORES') {
+        const tokens = value.split(',');
+        coreStatuses = [];
+        for (let i = 0; i < tokens.length && i < 8; i++) {
+          const tok = tokens[i].trim().toLowerCase();
+          if (tok === 'off') coreStatuses.push({ coreId: i, online: false, loadPct: null });
+          else if (tok === 'on') coreStatuses.push({ coreId: i, online: true, loadPct: null });
+          else if (/^[0-9]+$/.test(tok)) {
+            const pct = Number.parseInt(tok, 10);
+            if (pct >= 0 && pct <= 100) coreStatuses.push({ coreId: i, online: true, loadPct: pct });
+          }
+        }
       }
     }
-    return { timestampNs, energyUjByRail, powerUwByRail, cpu0FreqKhz, cpu1FreqKhz, gpuFreqHz, cpuTempC };
+    const voltages = Object.keys(voltMap).length ? voltMap : null;
+    return { timestampNs, energyUjByRail, powerUwByRail, cpu0FreqKhz, cpu1FreqKhz, gpuFreqHz, cpuTempC, voltages, coreStatuses };
   }
 
   function computeQptDelta(prev, curr) {
@@ -1179,7 +1250,7 @@
     const cpuLargeMw = railPowerMw('cpu-l');
     const gpuMw = railPowerMw('gpu');
     const nspMw = railPowerMw('nsp');
-    if (cpuMidMw === null && cpuLargeMw === null && gpuMw === null && nspMw === null) return null;
+    if (cpuMidMw === null && cpuLargeMw === null && gpuMw === null && nspMw === null && !curr.voltages) return null;
     const cpuTotalMw = cpuMidMw === null && cpuLargeMw === null ? null : (cpuMidMw || 0) + (cpuLargeMw || 0);
     const socTotalMw = (cpuMidMw || 0) + (cpuLargeMw || 0) + (gpuMw || 0) + (nspMw || 0);
     return {
@@ -1194,6 +1265,8 @@
       cpu1FreqKhz: curr.cpu1FreqKhz || 0,
       gpuFreqHz: curr.gpuFreqHz || 0,
       cpuTempC: curr.cpuTempC !== undefined ? curr.cpuTempC : null,
+      voltages: curr.voltages || null,
+      coreStatuses: Array.isArray(curr.coreStatuses) ? curr.coreStatuses : [],
     };
   }
 
@@ -1637,7 +1710,7 @@
         title: 'SoC 平台与架构',
         status: 'WARN',
         summary: `非 SM8850 高通平台（${input.socModel}）`,
-        detail: '本工具主要面向 SM8850；若下方内核接口与 pdp_cdb 检查通过，可谨慎试用温和档位并验证重启后生效情况，SCMI mV 换算系数可能不准确。',
+        detail: 'CPU OEM Set 调压的验证范围为 SM8850。非 SM8850 的 SCMI 信息仅供只读诊断；电压表可读不代表支持 OEM Set 调压。',
         blocking: false,
       });
     } else {
@@ -1770,7 +1843,7 @@
         title: 'pdp_cdb 固件调压表',
         status: 'FAIL',
         summary: '所有 Set 档位均为 0 mV',
-        detail: `已解出 ${input.pdpCdbPath || 'pdp_cdb'}，但所有组别未配置任何电压偏移，切换 Set 不会起作用。`,
+        detail: `已解出 ${input.pdpCdbPath || 'pdp_cdb'}：已识别档位的有效 CX/MX 偏移均为 0 mV。相同电压曲线不能凭 SCMI 确认唯一运行档位。`,
         blocking: true,
       });
     } else if (!undervoltSets.length) {
@@ -2210,6 +2283,7 @@
       firmwareIndex,
       scmiInferredIndex: scmiInference.setId,
       scmiInferenceSummary: scmiInference.summary,
+      scmiAmbiguousAcrossDriftModels: Boolean(scmiInference.ambiguousAcrossDriftModels),
     });
     const activeBootSet =
       bootSet.runningIndex !== null && pdpCdb
@@ -2293,7 +2367,10 @@
 
   function enrichSnapshotHelpers(snapshot) {
     const sdamIdx = snapshot.sdamCpussIndex;
-    const pendingSetIndex = snapshot.bootSet.pendingIndex(sdamIdx);
+    const inferredSet = snapshot.bootSet.scmiInferredIndex;
+    const scmiDisagreesWithStock = snapshot.bootSet.firmwareIndex === null &&
+      Number.isInteger(inferredSet) && inferredSet >= 2 && inferredSet <= 7;
+    const needsStockRestage = sdamIdx === 1 && snapshot.bootSet.stagedThisBootIndex !== 1 && scmiDisagreesWithStock;
     const sdamResetAfterBoot =
       typeof snapshot.bootSet.isSdamResetAfterBoot === 'function'
         ? snapshot.bootSet.isSdamResetAfterBoot(sdamIdx)
@@ -2309,7 +2386,7 @@
     const canWriteOverrides = snapshot.adjAvailable && snapshot.adjSetNodePresent;
     const overrideLockedByFirmware = Boolean(pdpCdb && pdpCdb.overrideSetId !== null && pdpCdb.overrideSetId !== 0);
     const canSaveStockBaseline =
-      snapshot.bootCpussIndex === 1 &&
+      snapshot.bootCpussIndex === 1 && !scmiDisagreesWithStock &&
       (snapshot.bootSet.firstSdamIndex === 1 || snapshot.bootSet.stockResetToZeroAfterSet1) &&
       !snapshot.bootSet.rebootReadbackMismatch &&
       !snapshot.cdtStatus.key7Enabled &&
@@ -2317,7 +2394,12 @@
       (!pdpCdb || pdpCdb.overrideSetId === null || pdpCdb.overrideSetId === 0 || pdpCdb.overrideSetId === 1) &&
       snapshot.scmiPoints.length > 0;
 
+    const pendingSetIndex = !overrideLockedByFirmware && sdamIdx === 1 &&
+      snapshot.bootSet.stagedThisBootIndex === 1 && scmiDisagreesWithStock
+      ? 1 : snapshot.bootSet.pendingIndex(sdamIdx);
     snapshot.pendingSetIndex = pendingSetIndex;
+    snapshot.scmiDisagreesWithStock = scmiDisagreesWithStock;
+    snapshot.needsStockRestage = needsStockRestage;
     snapshot.pendingReboot = pendingSetIndex !== null;
     snapshot.sdamResetAfterBoot = sdamResetAfterBoot;
     snapshot.activeBootSet = activeBootSet;
@@ -2332,7 +2414,7 @@
         snapshot.sdamCpussIndex !== null &&
         snapshot.sdamGlobalIndex !== null &&
         !overrideLockedByFirmware &&
-        setId !== snapshot.sdamCpussIndex &&
+        (setId !== snapshot.sdamCpussIndex || (setId === 1 && needsStockRestage)) &&
         (setId === 1 ||
           (snapshot.compatibility.level !== 'UNSUPPORTED' &&
             Boolean(pdpCdb && pdpCdb.sets.some((s) => s.setId === setId))))

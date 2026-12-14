@@ -225,6 +225,118 @@ class QptPowerMonitorTest {
         assertFalse(tracker.isFrozen)
     }
 
+    @Test
+    fun parsesPmicLiveVoltagesIgnoresCollapsedInSessionMeanAndMatchesScmi() {
+        val frame1 = QptPowerParser.parseStreamFrame(
+            "QPT_SAMPLE_NS=1000000000\tQPT_RAIL=cpu-m:100000\tFREQ_CPU0_KHZ=1785600\tFREQ_CPU1_KHZ=883200\t" +
+                "VOLT_APC0_MV=552:552\tVOLT_APC1_MV=0:516\tVOLT_AMX0_MV=736:736\tVOLT_AMX1_MV=0:664\t" +
+                "VOLT_GFX_MV=0:464\tVOLT_CX_MV=608:608\tVOLT_MX_MV=736:736",
+        )!!
+        val frame2 = QptPowerParser.parseStreamFrame(
+            "QPT_SAMPLE_NS=2000000000\tQPT_RAIL=cpu-m:400000\tFREQ_CPU0_KHZ=1324800\tFREQ_CPU1_KHZ=2112000\t" +
+                "VOLT_APC0_MV=504:504\tVOLT_APC1_MV=584:584\tVOLT_GFX_MV=464:464",
+        )!!
+        val frame3 = QptPowerParser.parseStreamFrame(
+            "QPT_SAMPLE_NS=3000000000\tQPT_RAIL=cpu-m:700000\tFREQ_CPU0_KHZ=1324800\tFREQ_CPU1_KHZ=883200\t" +
+                "VOLT_APC0_MV=496:496\tVOLT_APC1_MV=0:516\tVOLT_GFX_MV=0:464",
+        )!!
+
+        val v1 = checkNotNull(frame1.voltages)
+        assertEquals(RailVoltage(552, 552), v1.apc0)
+        assertEquals(RailVoltage(0, 516), v1.apc1)
+        assertFalse(checkNotNull(v1.apc1).isActive)
+        assertNull(checkNotNull(v1.apc1).activeMv)
+        assertEquals(RailVoltage(608, 608), v1.cx)
+        assertEquals(RailVoltage(736, 736), v1.mx)
+
+        // Voltage-only frame (without QPT rails) still parses, while invalid values are rejected
+        val voltOnly = QptPowerParser.parseStreamFrame(
+            "QPT_SAMPLE_NS=4000000000\tVOLT_APC0_MV=500:500\tVOLT_APC1_MV=99:500\tVOLT_GFX_MV=2000:2000",
+        )!!
+        assertEquals(RailVoltage(500, 500), voltOnly.voltages?.apc0)
+        assertNull(voltOnly.voltages?.apc1)
+        assertNull(voltOnly.voltages?.gfx)
+
+        val d1 = QptPowerParser.computeDelta(frame1, frame2)!!
+        val d2 = QptPowerParser.computeDelta(frame2, frame3)!!
+        val tracker = QptSessionTracker(maxSamples = 10)
+        tracker.add(d1)
+        val stats = tracker.add(d2)
+        // apc0 active in both (504, 496 -> avg 500), apc1 active only in d1 (584, collapsed in d2 -> avg 584)
+        assertEquals(500, stats.avgApc0Mv)
+        assertEquals(584, stats.avgApc1Mv)
+        assertEquals(464, stats.avgGfxMv)
+
+        val rows = listOf(
+            VoltageDiffRow(0, 1324800L, 528, 556, -28, null),
+            VoltageDiffRow(0, 1785600L, 576, 604, -28, null),
+            VoltageDiffRow(1, 2112000L, 604, 624, -20, null),
+        )
+        assertEquals(576, QptPowerParser.matchScmiVoltageMv(rows, 0, 1785600))
+        assertEquals(528, QptPowerParser.matchScmiVoltageMv(rows, 0, 1325000))
+        assertEquals(604, QptPowerParser.matchScmiVoltageMv(rows, 1, 2112000))
+        assertNull(QptPowerParser.matchScmiVoltageMv(rows, 1, 3800000))
+        assertNull(QptPowerParser.matchScmiVoltageMv(rows, 0, 0))
+    }
+
+    @Test
+    fun parsesCpuCoresTokensAndBuildsPerCoreVoltagesAcrossSharedRails() {
+        val sample = checkNotNull(
+            QptPowerParser.parseStreamFrame(
+                "QPT_SAMPLE_NS=5000000000\tQPT_RAIL=cpu-m:500000\tFREQ_CPU0_KHZ=1785600\tFREQ_CPU1_KHZ=2438400\t" +
+                    "VOLT_APC0_MV=552:552\tVOLT_APC1_MV=616:616\tCPU_CORES=12,on,35,off,bad,100,82,off",
+            ),
+        )
+        assertEquals(7, sample.coreStatuses.size)
+        assertEquals(CpuCoreStatus(0, true, 12), sample.coreStatuses[0])
+        assertEquals(CpuCoreStatus(1, true, null), sample.coreStatuses[1])
+        assertEquals(CpuCoreStatus(2, true, 35), sample.coreStatuses[2])
+        assertEquals(CpuCoreStatus(3, false, null), sample.coreStatuses[3])
+        assertEquals(CpuCoreStatus(5, true, 100), sample.coreStatuses[4])
+        assertEquals(CpuCoreStatus(6, true, 82), sample.coreStatuses[5])
+        assertEquals(CpuCoreStatus(7, false, null), sample.coreStatuses[6])
+
+        val perCore = QptPowerParser.buildPerCoreVoltages(
+            voltages = sample.voltages,
+            coreStatuses = sample.coreStatuses,
+            cpu0FreqKhz = sample.cpu0FreqKhz,
+            cpu1FreqKhz = sample.cpu1FreqKhz,
+        )
+        assertEquals(8, perCore.size)
+        // CPU 0..2 active on APC0 (552 mV), CPU 3 offline -> null activeMv with setMv preserved
+        assertEquals(552, perCore[0].activeMv)
+        assertEquals(12, perCore[0].loadPct)
+        assertEquals(552, perCore[1].activeMv)
+        assertNull(perCore[1].loadPct)
+        assertEquals(552, perCore[2].activeMv)
+        assertFalse(perCore[3].online)
+        assertNull(perCore[3].activeMv)
+        assertEquals(552, perCore[3].setMv)
+        // CPU 4 missing from coreStatuses defaults to online on domain 0
+        assertEquals(552, perCore[4].activeMv)
+        assertEquals(552, perCore[5].activeMv)
+        assertEquals(100, perCore[5].loadPct)
+        // CPU 6 active on APC1 (616 mV), CPU 7 offline
+        assertEquals(616, perCore[6].activeMv)
+        assertEquals(82, perCore[6].loadPct)
+        assertEquals(1, perCore[6].domain)
+        assertFalse(perCore[7].online)
+        assertNull(perCore[7].activeMv)
+        assertEquals(616, perCore[7].setMv)
+
+        // Power-collapsed APC1 yields activeMv=null across online CPU 6..7 while keeping setMv
+        val collapsed = QptPowerParser.buildPerCoreVoltages(
+            voltages = LiveRailVoltages(apc0 = RailVoltage(484, 484), apc1 = RailVoltage(0, 516)),
+            coreStatuses = listOf(CpuCoreStatus(6, true, 0), CpuCoreStatus(7, true, 0)),
+            cpu0FreqKhz = 691200,
+            cpu1FreqKhz = 883200,
+        )
+        assertEquals(484, collapsed[0].activeMv)
+        assertNull(collapsed[6].activeMv)
+        assertEquals(516, collapsed[6].setMv)
+        assertEquals(0, collapsed[6].freqKhz)
+    }
+
     private fun assertNullableEquals(expected: Double?, actual: Double?) {
         if (expected == null) {
             assertNull(actual)

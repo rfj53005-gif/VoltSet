@@ -211,6 +211,7 @@
       firmwareIndex: snap.bootSet.firmwareIndex,
       scmiInferredIndex: scmiInference.setId,
       scmiInferenceSummary: scmiInference.summary,
+      scmiAmbiguousAcrossDriftModels: Boolean(scmiInference.ambiguousAcrossDriftModels),
     });
     const activeSet =
       updatedBootSet.runningIndex !== null && snap.pdpCdb
@@ -603,6 +604,7 @@
           firmwareIndex: snap.bootSet.firmwareIndex,
           scmiInferredIndex: snap.bootSet.scmiInferredIndex ?? null,
           scmiInferenceSummary: snap.bootSet.scmiInferenceSummary ?? null,
+          scmiAmbiguousAcrossDriftModels: snap.bootSet.scmiAmbiguousAcrossDriftModels,
         }),
         sdamCpussIndex: newCpuss,
         sdamGlobalIndex: newGlobal,
@@ -781,7 +783,9 @@
           <div class="row-between">
             <div>
               <strong>已设定下次开机为 Set ${snap.pendingSetIndex}</strong>
-              <div style="margin-top:2px">当前硬件仍按 ${running !== null ? `Set ${running}` : '开机原状态'} 运行，需完整重启。</div>
+              <div style="margin-top:2px">${snap.pendingSetIndex === 1
+                ? 'SDAM 写入成功不等于电压已恢复；请完整重启后核对。'
+                : `当前硬件仍按 ${running !== null ? `Set ${running}` : '开机原状态'} 运行，需完整重启。`}</div>
             </div>
             <div class="row wrap">
               <button type="button" id="rebootBtn" ${controlsEnabled ? '' : 'disabled'}>立即重启</button>
@@ -796,8 +800,8 @@
       : '';
 
     const resetBtn =
-      sdamIdx !== null && sdamIdx !== 1 && !snap.overrideLockedByFirmware
-        ? `<button type="button" id="resetSet1Btn" ${controlsEnabled && snap.canSelectSet(1) ? '' : 'disabled'}>还原默认 Set 1</button>`
+      sdamIdx !== null && (sdamIdx !== 1 || snap.needsStockRestage) && !snap.overrideLockedByFirmware
+        ? `<button type="button" id="resetSet1Btn" ${controlsEnabled && snap.canSelectSet(1) ? '' : 'disabled'}>${snap.needsStockRestage ? '重新写入默认 Set 1' : '还原默认 Set 1'}</button>`
         : '';
 
     const abnormalBootBanner =
@@ -832,9 +836,15 @@
             <div class="label-xs tnum">${esc(regStr)} · Global ${snap.sdamGlobalIndex ?? '--'}</div>
           </div>
         </div>
+        ${snap.bootSet.scmiAmbiguousAcrossDriftModels
+          ? '<div class="banner warn">SCMI 曲线无法唯一确认开机档位。仅凭此结果，无需重启。</div>'
+          : ''}
         ${readbackNotice}
         ${measuredBox}
         ${pendingBanner}
+        ${snap.needsStockRestage && !snap.sdamResetAfterBoot
+          ? '<div class="banner warn">SDAM 已读回 Set 1，但 SCMI 更符合降压档；不能确认电压已恢复。</div>'
+          : ''}
         ${resetBtn ? `<div class="row">${resetBtn}</div>` : ''}
       </div>
     `;

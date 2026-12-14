@@ -2,6 +2,50 @@ package io.voltset.sm8850.core
 
 import kotlin.math.roundToInt
 
+/** Live PMIC hardware voltage readback (`validMv=0` indicates the rail is power-collapsed). */
+data class RailVoltage(
+    val validMv: Int,
+    val setMv: Int,
+) {
+    val isActive: Boolean get() = validMv > 0
+    val activeMv: Int? get() = validMv.takeIf { it > 0 }
+}
+
+/** Live online and CPU utilization snapshot for a single CPU core (`0..7`). */
+data class CpuCoreStatus(
+    val coreId: Int,
+    val online: Boolean,
+    val loadPct: Int? = null,
+)
+
+/** Per-core real-time view combining core state/load with its shared PMIC closed-loop rail voltage. */
+data class PerCoreVoltage(
+    val coreId: Int,
+    val domain: Int,
+    val online: Boolean,
+    val loadPct: Int?,
+    val freqKhz: Int,
+    val activeMv: Int?,
+    val setMv: Int?,
+) {
+    val isPowered: Boolean get() = activeMv != null
+}
+
+/** Snapshot of SM8850 PMH0110 real-time closed-loop rail voltages. */
+data class LiveRailVoltages(
+    val apc0: RailVoltage? = null,
+    val apc1: RailVoltage? = null,
+    val amx0: RailVoltage? = null,
+    val amx1: RailVoltage? = null,
+    val gfx: RailVoltage? = null,
+    val cx: RailVoltage? = null,
+    val mx: RailVoltage? = null,
+) {
+    val hasAny: Boolean
+        get() = apc0 != null || apc1 != null || amx0 != null || amx1 != null ||
+            gfx != null || cx != null || mx != null
+}
+
 /** Raw cumulative energy snapshot (`uJ`) read from `/sys/class/powercap/qpt:0:*`. */
 data class QptRawSample(
     val timestampNs: Long,
@@ -11,6 +55,8 @@ data class QptRawSample(
     val cpu1FreqKhz: Int = 0,
     val gpuFreqHz: Long = 0L,
     val cpuTempC: Double? = null,
+    val voltages: LiveRailVoltages? = null,
+    val coreStatuses: List<CpuCoreStatus> = emptyList(),
 )
 
 /** Per-interval average hardware power (`mW`) computed between two QPT energy samples. */
@@ -24,6 +70,8 @@ data class QptInstantPower(
     val cpu1FreqKhz: Int = 0,
     val gpuFreqHz: Long = 0L,
     val cpuTempC: Double? = null,
+    val voltages: LiveRailVoltages? = null,
+    val coreStatuses: List<CpuCoreStatus> = emptyList(),
 ) {
     val cpuTotalMw: Double?
         get() = if (cpuMidMw == null && cpuLargeMw == null) {
@@ -52,6 +100,9 @@ data class QptSessionStats(
     val avgCpu0Mhz: Int = 0,
     val avgCpu1Mhz: Int = 0,
     val avgCpuTempC: Double? = null,
+    val avgApc0Mv: Int? = null,
+    val avgApc1Mv: Int? = null,
+    val avgGfxMv: Int? = null,
 )
 
 /** Saved hardware average power snapshot for a given OEM Set ID, used for Set-to-Set comparison. */
@@ -89,6 +140,9 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
     private val cpu0Mhz = WeightedMetric()
     private val cpu1Mhz = WeightedMetric()
     private val cpuTempC = WeightedMetric()
+    private val apc0Mv = WeightedMetric()
+    private val apc1Mv = WeightedMetric()
+    private val gfxMv = WeightedMetric()
 
     val isFrozen: Boolean get() = zeroSocStreak >= 3
 
@@ -142,6 +196,9 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
         cpu0Mhz.add(sample.cpu0FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
         cpu1Mhz.add(sample.cpu1FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
         cpuTempC.add(sample.cpuTempC, w)
+        apc0Mv.add(sample.voltages?.apc0?.activeMv?.toDouble(), w)
+        apc1Mv.add(sample.voltages?.apc1?.activeMv?.toDouble(), w)
+        gfxMv.add(sample.voltages?.gfx?.activeMv?.toDouble(), w)
     }
 
     private fun subtractMetrics(sample: QptInstantPower) {
@@ -155,6 +212,9 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
         cpu0Mhz.remove(sample.cpu0FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
         cpu1Mhz.remove(sample.cpu1FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
         cpuTempC.remove(sample.cpuTempC, w)
+        apc0Mv.remove(sample.voltages?.apc0?.activeMv?.toDouble(), w)
+        apc1Mv.remove(sample.voltages?.apc1?.activeMv?.toDouble(), w)
+        gfxMv.remove(sample.voltages?.gfx?.activeMv?.toDouble(), w)
     }
 
     private fun clearMetrics() {
@@ -166,6 +226,9 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
         cpu0Mhz.clear()
         cpu1Mhz.clear()
         cpuTempC.clear()
+        apc0Mv.clear()
+        apc1Mv.clear()
+        gfxMv.clear()
     }
 
     private fun resync() {
@@ -188,6 +251,9 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
         avgCpu0Mhz = cpu0Mhz.mean()?.roundToInt() ?: 0,
         avgCpu1Mhz = cpu1Mhz.mean()?.roundToInt() ?: 0,
         avgCpuTempC = cpuTempC.mean(),
+        avgApc0Mv = apc0Mv.mean()?.roundToInt(),
+        avgApc1Mv = apc1Mv.mean()?.roundToInt(),
+        avgGfxMv = gfxMv.mean()?.roundToInt(),
     )
 
     private class WeightedMetric {
@@ -236,7 +302,83 @@ object QptPowerParser {
         val timestampNs = line.substring(SAMPLE_PREFIX.length, separator).toLongOrNull()
             ?.takeIf { it > 0 } ?: return null
         return parseSample(line.substring(separator + 1).replace('\t', '\n'), timestampNs)
-            .takeIf { it.energyUjByRail.isNotEmpty() }
+            .takeIf { it.energyUjByRail.isNotEmpty() || it.voltages?.hasAny == true }
+    }
+
+    private fun parseRailVoltage(value: String): RailVoltage? {
+        val colon = value.indexOf(':')
+        if (colon <= 0) return null
+        val valid = value.substring(0, colon).trim().toIntOrNull() ?: return null
+        val set = value.substring(colon + 1).trim().toIntOrNull() ?: return null
+        if (set !in 300..1500) return null
+        if (valid != 0 && valid !in 300..1500) return null
+        return RailVoltage(validMv = valid, setMv = set)
+    }
+
+    fun matchScmiVoltageMv(rows: List<VoltageDiffRow>, domain: Int, freqKhz: Int): Int? {
+        if (freqKhz <= 0 || rows.isEmpty()) return null
+        val target = freqKhz.toLong()
+        var bestRow: VoltageDiffRow? = null
+        var bestDiff = Long.MAX_VALUE
+        for (row in rows) {
+            if (row.domain != domain) continue
+            val diff = kotlin.math.abs(row.freqKhz - target)
+            if (diff == 0L) return row.currentMv
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestRow = row
+            }
+        }
+        return if (bestDiff <= 15_000L) bestRow?.currentMv else null
+    }
+
+    private fun parseCoreStatuses(value: String): List<CpuCoreStatus> {
+        if (value.isBlank()) return emptyList()
+        val tokens = value.split(',')
+        val out = ArrayList<CpuCoreStatus>(minOf(tokens.size, 8))
+        for (i in tokens.indices) {
+            if (i >= 8) break
+            val tok = tokens[i].trim().lowercase()
+            when (tok) {
+                "off" -> out += CpuCoreStatus(coreId = i, online = false, loadPct = null)
+                "on" -> out += CpuCoreStatus(coreId = i, online = true, loadPct = null)
+                else -> {
+                    val pct = tok.toIntOrNull()?.takeIf { it in 0..100 }
+                    if (pct != null) {
+                        out += CpuCoreStatus(coreId = i, online = true, loadPct = pct)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fun buildPerCoreVoltages(
+        voltages: LiveRailVoltages?,
+        coreStatuses: List<CpuCoreStatus>,
+        cpu0FreqKhz: Int,
+        cpu1FreqKhz: Int,
+    ): List<PerCoreVoltage> {
+        val statusById = coreStatuses.associateBy { it.coreId }
+        val out = ArrayList<PerCoreVoltage>(8)
+        for (id in 0 until 8) {
+            val domain = if (id < 6) 0 else 1
+            val rail = if (domain == 0) voltages?.apc0 else voltages?.apc1
+            val freq = if (domain == 0) cpu0FreqKhz else cpu1FreqKhz
+            val status = statusById[id]
+            val online = status?.online ?: if (domain == 0) true else (rail?.isActive == true || freq > 0)
+            val powered = online && rail?.isActive == true
+            out += PerCoreVoltage(
+                coreId = id,
+                domain = domain,
+                online = online,
+                loadPct = if (online) status?.loadPct else null,
+                freqKhz = if (powered) freq else 0,
+                activeMv = if (online) rail?.activeMv else null,
+                setMv = rail?.setMv,
+            )
+        }
+        return out
     }
 
     fun parseSample(output: String, timestampNs: Long): QptRawSample {
@@ -246,6 +388,14 @@ object QptPowerParser {
         var cpu1Freq = 0
         var gpuFreq = 0L
         var cpuTempC: Double? = null
+        var apc0: RailVoltage? = null
+        var apc1: RailVoltage? = null
+        var amx0: RailVoltage? = null
+        var amx1: RailVoltage? = null
+        var gfx: RailVoltage? = null
+        var cx: RailVoltage? = null
+        var mx: RailVoltage? = null
+        var coreStatuses: List<CpuCoreStatus> = emptyList()
 
         for (rawLine in output.lineSequence()) {
             val line = rawLine.trim()
@@ -279,8 +429,26 @@ object QptPowerParser {
                 "FREQ_CPU1_KHZ" -> cpu1Freq = value.toIntOrNull()?.coerceAtLeast(0) ?: 0
                 "FREQ_GPU_HZ" -> gpuFreq = value.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                 "TEMP_CPU_MC" -> cpuTempC = value.toDoubleOrNull()?.takeIf { it in 1000.0..130000.0 }?.div(1000.0)
+                "VOLT_APC0_MV" -> apc0 = parseRailVoltage(value)
+                "VOLT_APC1_MV" -> apc1 = parseRailVoltage(value)
+                "VOLT_AMX0_MV" -> amx0 = parseRailVoltage(value)
+                "VOLT_AMX1_MV" -> amx1 = parseRailVoltage(value)
+                "VOLT_GFX_MV" -> gfx = parseRailVoltage(value)
+                "VOLT_CX_MV" -> cx = parseRailVoltage(value)
+                "VOLT_MX_MV" -> mx = parseRailVoltage(value)
+                "CPU_CORES" -> coreStatuses = parseCoreStatuses(value)
             }
         }
+
+        val voltages = LiveRailVoltages(
+            apc0 = apc0,
+            apc1 = apc1,
+            amx0 = amx0,
+            amx1 = amx1,
+            gfx = gfx,
+            cx = cx,
+            mx = mx,
+        ).takeIf { it.hasAny }
 
         return QptRawSample(
             timestampNs = timestampNs,
@@ -290,6 +458,8 @@ object QptPowerParser {
             cpu1FreqKhz = cpu1Freq,
             gpuFreqHz = gpuFreq,
             cpuTempC = cpuTempC,
+            voltages = voltages,
+            coreStatuses = coreStatuses,
         )
     }
 
@@ -314,7 +484,7 @@ object QptPowerParser {
         val large = railPowerMw(RAIL_CPU_LARGE)
         val gpu = railPowerMw(RAIL_GPU)
         val nsp = railPowerMw(RAIL_NSP)
-        if (mid == null && large == null && gpu == null && nsp == null) return null
+        if (mid == null && large == null && gpu == null && nsp == null && curr.voltages?.hasAny != true) return null
 
         return QptInstantPower(
             cpuMidMw = mid,
@@ -326,6 +496,8 @@ object QptPowerParser {
             cpu1FreqKhz = curr.cpu1FreqKhz,
             gpuFreqHz = curr.gpuFreqHz,
             cpuTempC = curr.cpuTempC,
+            voltages = curr.voltages,
+            coreStatuses = curr.coreStatuses,
         )
     }
 
@@ -353,6 +525,9 @@ object QptPowerParser {
         val cpu0Mhz = weightedMean { it.cpu0FreqKhz.takeIf { f -> f > 0 }?.div(1000.0) }?.roundToInt() ?: 0
         val cpu1Mhz = weightedMean { it.cpu1FreqKhz.takeIf { f -> f > 0 }?.div(1000.0) }?.roundToInt() ?: 0
         val tempC = weightedMean { it.cpuTempC }
+        val avgApc0 = weightedMean { it.voltages?.apc0?.activeMv?.toDouble() }?.roundToInt()
+        val avgApc1 = weightedMean { it.voltages?.apc1?.activeMv?.toDouble() }?.roundToInt()
+        val avgGfx = weightedMean { it.voltages?.gfx?.activeMv?.toDouble() }?.roundToInt()
 
         return QptSessionStats(
             sampleCount = samples.size,
@@ -365,6 +540,9 @@ object QptPowerParser {
             avgCpu0Mhz = cpu0Mhz,
             avgCpu1Mhz = cpu1Mhz,
             avgCpuTempC = tempC,
+            avgApc0Mv = avgApc0,
+            avgApc1Mv = avgApc1,
+            avgGfxMv = avgGfx,
         )
     }
 

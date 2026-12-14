@@ -388,6 +388,52 @@ function webUiPage(tab = 'power', snapshot = { bootCpussIndex: 6, systemProbe: {
   return { window, page, nodes, redraws: () => redraws };
 }
 
+test('WebUI can explicitly restage stock after false Set 1 readback, without claiming stock is restored', async (t) => {
+  const f = fixture(t);
+  const readByte = mockSdam(f);
+  const nvmem = f.at("/sys/devices/0-00/sdam@7100/sdam2/nvmem");
+  const initial = fs.readFileSync(nvmem);
+  initial[81] = 0x99;
+  fs.writeFileSync(nvmem, initial);
+  const golden = await C.buildDeviceSnapshot(fs.readFileSync(new URL('../../shared-fixtures/status-golden.txt', import.meta.url), 'utf8'));
+  const boot = { firstSdamIndex: 1, previousTargetIndex: null, stagedThisBootIndex: null, firmwareIndex: null, scmiInferredIndex: 6 };
+  const makeSnap = (b, extra = {}) => C.enrichSnapshotHelpers({
+    ...golden, bootId: BOOT, sdamCpussIndex: 1, sdamGlobalIndex: 1,
+    bootSet: C.computeBootSetStatus(b), ...extra,
+  });
+  const snap = makeSnap(boot);
+  assert.equal(snap.bootCpussIndex, 1); // First SDAM observation, not verification.
+  assert.equal(snap.needsStockRestage, true);
+  assert.equal(snap.canSaveStockBaseline, false);
+  assert.equal(snap.pendingReboot, false);
+  assert.equal(makeSnap({ ...boot, scmiInferredIndex: 1 }).canSelectSet(1), false);
+  assert.equal(makeSnap({ ...boot, scmiInferredIndex: null }).canSelectSet(1), false);
+  assert.equal(makeSnap(boot, { adjSetNodePresent: false }).canSelectSet(1), false);
+  const { window, page, nodes } = webUiPage('sets', snap);
+  assert.ok(nodes.get('resetSet1Btn'));
+  assert.equal(nodes.get('rebootBtn'), undefined);
+
+  const calls = [];
+  window.ksu = {
+    exec(command, _opts, cb) {
+      calls.push(command);
+      const result = f.run(['-c', f.translate(command)]);
+      window[cb](result.status, result.stdout, result.stderr);
+    },
+  };
+  nodes.get('resetSet1Btn').onclick();
+  assert.equal(calls.length, 0);
+  await nodes.get('modalConfirm').onclick();
+  assert.equal(page.state.error, null);
+  assert.equal(calls.length, 1);
+  assert.equal(readByte(), 0x99);
+  assert.equal(page.state.snapshot.pendingSetIndex, 1);
+  assert.equal(page.state.snapshot.canSelectSet(1), false);
+  assert.equal(page.state.snapshot.canSaveStockBaseline, false);
+  assert.ok(nodes.get('rebootBtn'));
+  assert.equal(makeSnap({ ...boot, previousTargetIndex: 1, scmiInferredIndex: 1 }).pendingReboot, false);
+});
+
 test('WebUI previews against the boot Set and can confirm a stock reset after losing the firmware table', async (t) => {
   const f = fixture(t);
   const readByte = mockSdam(f);
@@ -887,4 +933,29 @@ test('WebUI shows SCMI-verified boot Set and one-tap re-arm when SDAM2 is reset 
   assert.equal(page.state.snapshot.sdamResetAfterBoot, false);
   assert.equal(page.state.snapshot.pendingReboot, false);
   assert.match(html, /SCMI 实测 Set 6 已生效 · SDAM2 已补写保持 Set 6/);
+
+  // An ambiguous SCMI readout is shown independently of the SDAM estimate
+  // and must not create a re-arm button or an artificial pending reboot.
+  const ambiguous = (firstSdamIndex, stagedThisBootIndex, sdamCpussIndex) => C.enrichSnapshotHelpers({
+    ...golden,
+    bootId: BOOT,
+    sdamCpussIndex,
+    bootSet: C.computeBootSetStatus({
+      firstSdamIndex, previousTargetIndex: 5, stagedThisBootIndex,
+      scmiAmbiguousAcrossDriftModels: true,
+    }),
+  });
+  for (const firstSdam of [0, 5]) {
+    page.state.snapshot = ambiguous(firstSdam, null, firstSdam);
+    page.render();
+    assert.match(html, /SCMI 曲线无法唯一确认开机档位/);
+    assert.doesNotMatch(html, /SCMI 实测确认|id="rearmBootSetBtn"|id="rebootBtn"/);
+    if (firstSdam === 5) assert.match(html, /由本次开机首次 SDAM 读回推定/);
+  }
+  page.state.snapshot = ambiguous(0, 6, 6);
+  page.render();
+  assert.match(html, /SCMI 曲线无法唯一确认开机档位/);
+  assert.match(html, /已设定下次开机为 Set 6/);
+  assert.match(html, /id="rebootBtn"/);
+
 });

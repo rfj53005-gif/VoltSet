@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
                     onCaptureBaseline = model::captureStockBaseline,
                     onUpdateAutoRestore = model::updateAutoRestore,
                     onToggleQptMonitor = model::toggleQptMonitor,
+                    onToggleOverlayMonitor = model::toggleOverlayMonitor,
                     onResetQptSession = model::resetQptSession,
                     onSavePowerRecord = model::saveCurrentSetPowerRecord,
                     onDeletePowerRecord = model::deletePowerRecord,

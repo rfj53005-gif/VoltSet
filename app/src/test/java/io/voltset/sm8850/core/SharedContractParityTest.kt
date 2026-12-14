@@ -93,6 +93,31 @@ class SharedContractParityTest {
         assertTrue(report.contains("内核崩溃记录 (pstore): none"))
     }
 
+    @Test
+    fun stockReadbackDoesNotHideRestoreWhenScmiStillMatchesUndervolt() {
+        val original = parseGoldenSnapshotPureJvm(File(resolveFixturesDir(), "status-golden.txt").readText())
+        val boot = BootSetStatus(1, null, null, null, scmiInferredIndex = 6)
+        val stockReadback = original.copy(sdamCpussIndex = 1, sdamGlobalIndex = 1, bootSet = boot)
+        assertEquals(1, stockReadback.bootCpussIndex) // First SDAM observation, not verification.
+        assertTrue(stockReadback.needsStockRestage)
+        assertTrue(stockReadback.canSelectSet(1))
+        assertFalse(stockReadback.canSaveStockBaseline)
+        assertNull(stockReadback.pendingSetIndex) // Before the explicit restore action.
+        assertFalse(stockReadback.copy(adjSetNodePresent = false).canSelectSet(1))
+        assertFalse(stockReadback.copy(bootSet = boot.copy(firmwareIndex = 1)).canSelectSet(1))
+        assertFalse(stockReadback.copy(bootSet = boot.copy(scmiInferredIndex = null)).canSelectSet(1))
+        assertFalse(stockReadback.copy(bootSet = boot.copy(scmiInferredIndex = 1)).canSelectSet(1))
+
+        val staged = stockReadback.copy(bootSet = boot.copy(stagedThisBootIndex = 1))
+        assertEquals(1, staged.pendingSetIndex)
+        assertFalse(staged.canSelectSet(1))
+        assertFalse(staged.canSaveStockBaseline)
+
+        val afterReboot = stockReadback.copy(bootSet = BootSetStatus(1, 1, null, null, scmiInferredIndex = 1))
+        assertNull(afterReboot.pendingSetIndex)
+        assertFalse(afterReboot.needsStockRestage)
+    }
+
     private fun resolveFixturesDir(): File {
         val candidates = listOf(
             File("shared-fixtures"),

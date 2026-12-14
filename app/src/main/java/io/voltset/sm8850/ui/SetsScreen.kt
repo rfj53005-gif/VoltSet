@@ -366,6 +366,21 @@ private fun StatusHeroCard(
                 )
             }
 
+            if (boot.scmiAmbiguousAcrossDriftModels) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = semantic.warnContainer,
+                    contentColor = semantic.onWarnContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "SCMI 曲线无法唯一确认开机档位。仅凭此结果，无需重启。",
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+
             val previous = boot.previousTargetIndex
             val firstRead = boot.firstSdamIndex
             if (snapshot.sdamResetAfterBoot && bootIndex != null) {
@@ -538,14 +553,21 @@ private fun StatusHeroCard(
                 }
             }
 
-            if (liveIndex != null && liveIndex != 1 && !snapshot.overrideLockedByFirmware) {
+            if (snapshot.needsStockRestage && !snapshot.sdamResetAfterBoot) {
+                Text(
+                    "SDAM 已读回 Set 1，但 SCMI 更符合降压档；不能确认电压已恢复。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (liveIndex != null && (liveIndex != 1 || snapshot.needsStockRestage) && !snapshot.overrideLockedByFirmware) {
                 OutlinedButton(
                     onClick = onResetDefault,
                     enabled = controlsEnabled && snapshot.canSelectSet(1),
                 ) {
                     Icon(painterResource(R.drawable.ic_restore), null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("还原默认 Set 1")
+                    Text(if (snapshot.needsStockRestage) "重新写入默认 Set 1" else "还原默认 Set 1")
                 }
             }
         }

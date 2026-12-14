@@ -88,7 +88,7 @@ object CompatibilityChecker {
                     title = "SoC 平台与架构",
                     status = CheckStatus.WARN,
                     summary = "非 SM8850 高通平台（${input.socModel}）",
-                    detail = "本工具主要面向 SM8850；若下方内核接口与 pdp_cdb 检查通过，可谨慎试用温和档位并验证重启后生效情况，SCMI mV 换算系数可能不准确。",
+                    detail = "CPU OEM Set 调压的验证范围为 SM8850。非 SM8850 的 SCMI 信息仅供只读诊断；电压表可读不代表支持 OEM Set 调压。",
                     blocking = false,
                 )
             else -> CompatibilityCheckItem(
@@ -222,7 +222,7 @@ object CompatibilityChecker {
                 title = "pdp_cdb 固件调压表",
                 status = CheckStatus.FAIL,
                 summary = "所有 Set 档位均为 0 mV",
-                detail = "已解出 ${input.pdpCdbPath ?: "pdp_cdb"}，但所有组别未配置任何电压偏移，切换 Set 不会起作用。",
+                detail = "已解出 ${input.pdpCdbPath ?: "pdp_cdb"}：已识别档位的有效 CX/MX 偏移均为 0 mV。相同电压曲线不能凭 SCMI 确认唯一运行档位。",
                 blocking = true,
             )
             undervoltSets.isEmpty() -> CompatibilityCheckItem(

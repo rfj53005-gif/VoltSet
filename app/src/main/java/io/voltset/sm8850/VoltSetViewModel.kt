@@ -2,8 +2,10 @@ package io.voltset.sm8850
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -11,10 +13,11 @@ import io.voltset.sm8850.core.AutoRestoreSnapshot
 import io.voltset.sm8850.core.BaselineSource
 import io.voltset.sm8850.core.ClusterSetSummary
 import io.voltset.sm8850.core.CompatibilityChecker
+import io.voltset.sm8850.core.CpuCoreStatus
 import io.voltset.sm8850.core.DeviceSnapshot
+import io.voltset.sm8850.core.LiveRailVoltages
 import io.voltset.sm8850.core.QptInstantPower
 import io.voltset.sm8850.core.QptPowerParser
-import io.voltset.sm8850.core.QptRawSample
 import io.voltset.sm8850.core.QptSessionStats
 import io.voltset.sm8850.core.QptSessionTracker
 import io.voltset.sm8850.core.SavedSetPowerRecord
@@ -23,14 +26,11 @@ import io.voltset.sm8850.core.VoltageSetEstimator
 import io.voltset.sm8850.core.VoltageSetProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 enum class VoltSetTab {
     SETS,
@@ -51,6 +51,13 @@ internal data class VoltSetUiState(
     val pendingConfirmSet: VoltageSetProfile? = null,
     val showRebootConfirm: Boolean = false,
     val qptMonitoring: Boolean = false,
+    val overlayMonitoring: Boolean = false,
+    val liveVoltages: LiveRailVoltages? = null,
+    val liveCoreStatuses: List<CpuCoreStatus> = emptyList(),
+    val liveCpu0FreqKhz: Int = 0,
+    val liveCpu1FreqKhz: Int = 0,
+    val liveGpuFreqHz: Long = 0L,
+    val liveTempC: Double? = null,
     val qptInstant: QptInstantPower? = null,
     val qptSession: QptSessionStats? = null,
     val qptHistory: List<QptInstantPower> = emptyList(),
@@ -81,17 +88,32 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     val state: StateFlow<VoltSetUiState> = _state.asStateFlow()
 
     private var lastSuccessfulRefreshMs: Long? = null
-    private var qptJob: Job? = null
     private var cpuStressJob: Job? = null
-    private var lastRawSample: QptRawSample? = null
-    private val qptTracker = QptSessionTracker(maxSamples = MAX_QPT_SAMPLES)
-    private val stressQptLock = Any()
-    private var stressQptTracker: QptSessionTracker? = null
 
     init {
         val loaded = QptPowerParser.deserializeRecords(powerPrefs.getString(KEY_RECORDS, null))
         if (loaded.isNotEmpty()) {
             _state.update { it.copy(savedPowerRecords = loaded) }
+        }
+        viewModelScope.launch {
+            LiveTelemetryHub.state.collect { telemetry ->
+                _state.update { current ->
+                    current.copy(
+                        qptMonitoring = telemetry.running,
+                        overlayMonitoring = telemetry.overlayActive,
+                        liveVoltages = telemetry.activeVoltages,
+                        liveCoreStatuses = telemetry.activeCoreStatuses,
+                        liveCpu0FreqKhz = telemetry.activeCpu0FreqKhz,
+                        liveCpu1FreqKhz = telemetry.activeCpu1FreqKhz,
+                        liveGpuFreqHz = telemetry.activeGpuFreqHz,
+                        liveTempC = telemetry.activeTempC,
+                        qptInstant = telemetry.instant,
+                        qptSession = telemetry.session,
+                        qptHistory = telemetry.history,
+                        qptError = telemetry.error,
+                    )
+                }
+            }
         }
     }
 
@@ -124,6 +146,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                 Triple(snap, sharedPower, autoRestore)
             }.onSuccess { (snap, sharedPower, autoRestore) ->
                 lastSuccessfulRefreshMs = SystemClock.elapsedRealtime()
+                LiveTelemetryHub.scmiRows = snap.voltageDiffRows
                 _state.update { current ->
                     current.copy(
                         loading = false,
@@ -185,6 +208,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         val updatedBootSet = snap.bootSet.copy(
             scmiInferredIndex = scmiInference.setId,
             scmiInferenceSummary = scmiInference.summary,
+            scmiAmbiguousAcrossDriftModels = scmiInference.ambiguousAcrossDriftModels,
         )
         val activeSet = updatedBootSet.runningIndex?.let { id -> snap.pdpCdb?.sets?.firstOrNull { it.setId == id } }
         val updated = snap.copy(
@@ -210,81 +234,62 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun toggleQptMonitor() {
-        if (_state.value.qptMonitoring) {
-            stopQptMonitor()
+        val telemetry = LiveTelemetryHub.state.value
+        if (telemetry.running) {
+            LiveTelemetryHub.release(TelemetryClient.IN_APP)
+            if (telemetry.overlayActive) {
+                LiveMonitorOverlayService.stop(getApplication())
+            }
             return
         }
         startQptMonitorInternal()
     }
 
+    fun toggleOverlayMonitor() {
+        val app = getApplication<Application>()
+        if (LiveTelemetryHub.state.value.overlayActive) {
+            LiveMonitorOverlayService.stop(app)
+            return
+        }
+        if (!Settings.canDrawOverlays(app)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${app.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { app.startActivity(intent) }
+            showMessage("请先授予 VoltSet 悬浮窗权限，返回后再点开启")
+            return
+        }
+        runCatching {
+            LiveMonitorOverlayService.start(app)
+        }.onFailure { err ->
+            showMessage("启动悬浮窗失败：${err.message ?: "请检查权限"}")
+        }
+    }
+
     private fun startQptMonitorInternal() {
-        if (_state.value.qptMonitoring) return
-        val previousJob = qptJob
-        lastRawSample = null
-        qptTracker.clear()
-        _state.update {
-            it.copy(
-                qptMonitoring = true,
-                qptInstant = null,
-                qptSession = null,
-                qptHistory = emptyList(),
-                qptError = null,
-            )
-        }
-        qptJob = viewModelScope.launch {
-            withContext(NonCancellable) { previousJob?.join() }
-            ensureActive()
-            attempt {
-                backend.streamPowerSamples().collect { sample ->
-                    val previous = lastRawSample
-                    lastRawSample = sample
-                    val delta = previous?.let { QptPowerParser.computeDelta(it, sample) } ?: return@collect
-                    val session = qptTracker.add(delta)
-                    synchronized(stressQptLock) {
-                        stressQptTracker?.add(delta)
-                    }
-                    val frozen = qptTracker.isFrozen
-                    val history = qptTracker.recentHistory(MAX_HISTORY_POINTS)
-                    _state.update {
-                        it.copy(
-                            qptInstant = delta,
-                            qptSession = session,
-                            qptHistory = history,
-                            qptError = if (frozen) "QPT 硬件计数器未增长（当前固件可能未启用实时功耗遥测）" else null,
-                        )
-                    }
-                }
-            }.onFailure { err ->
-                _state.update { it.copy(qptMonitoring = false, qptError = err.message ?: "读取硬件功耗失败") }
-            }
-        }
+        LiveTelemetryHub.acquire(getApplication(), TelemetryClient.IN_APP)
     }
 
     fun stopQptMonitor() {
-        qptJob?.cancel()
-        if (_state.value.qptMonitoring) {
-            _state.update { it.copy(qptMonitoring = false) }
-        }
+        LiveTelemetryHub.release(TelemetryClient.IN_APP)
     }
 
     fun resetQptSession() {
-        lastRawSample = null
-        qptTracker.clear()
-        _state.update { it.copy(qptInstant = null, qptSession = null, qptHistory = emptyList(), qptError = null) }
+        LiveTelemetryHub.resetSession()
     }
 
     fun startCpuStress(mode: CpuStressMode, seconds: Int) {
         val current = _state.value
         if (current.busy || cpuStressJob?.isActive == true) return
-        val hasQpt = current.snapshot?.systemProbe?.qptRails?.isNotEmpty() == true
-        val autoStartQpt = hasQpt && !current.qptMonitoring
+        val canMonitor = current.snapshot?.systemProbe?.qptRails?.isNotEmpty() == true ||
+            current.snapshot?.isSm8850 == true
+        val autoStartQpt = canMonitor && !LiveTelemetryHub.state.value.inAppActive
         if (autoStartQpt) {
             startQptMonitorInternal()
         }
         val stressTracker = QptSessionTracker(maxSamples = 0)
-        synchronized(stressQptLock) {
-            stressQptTracker = stressTracker
-        }
+        LiveTelemetryHub.attachStressTracker(stressTracker)
         _state.update {
             it.copy(
                 cpuStressRunning = true,
@@ -298,7 +303,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         cpuStressJob = viewModelScope.launch {
             try {
                 val stats = cpuStress.run(mode, seconds) { progress ->
-                    val window = synchronized(stressQptLock) { stressTracker.snapshot() }
+                    val window = LiveTelemetryHub.snapshotStressTracker(stressTracker)
                     _state.update {
                         it.copy(
                             cpuStressStats = progress,
@@ -308,7 +313,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                         )
                     }
                 }
-                val window = synchronized(stressQptLock) { stressTracker.snapshot() }
+                val window = LiveTelemetryHub.snapshotStressTracker(stressTracker)
                 val msg = if (stats.stoppedForThermal) {
                     "设备热状态过高，已自动停止 CPU 压测"
                 } else {
@@ -329,9 +334,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
             } catch (err: Exception) {
                 _state.update { it.copy(cpuStressMessage = err.message ?: "CPU 压测失败") }
             } finally {
-                synchronized(stressQptLock) {
-                    if (stressQptTracker === stressTracker) stressQptTracker = null
-                }
+                LiveTelemetryHub.detachStressTracker(stressTracker)
                 _state.update { it.copy(cpuStressRunning = false) }
                 if (autoStartQpt) {
                     stopQptMonitor()
@@ -560,6 +563,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         }
         viewModelScope.launch {
             attempt { saveBaseline(snap) }.onSuccess { updated ->
+                LiveTelemetryHub.scmiRows = updated.voltageDiffRows
                 val verb = if (isRefresh) "已刷新" else "已保存"
                 _state.update {
                     it.copy(
@@ -659,8 +663,6 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     companion object {
         private const val PREFS_NAME = "voltset_power_records"
         private const val KEY_RECORDS = "records_v1"
-        private const val MAX_QPT_SAMPLES = 600
-        private const val MAX_HISTORY_POINTS = 60
         private const val MIN_SAVE_SAMPLES = 3
     }
 }

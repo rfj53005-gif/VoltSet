@@ -8,6 +8,7 @@ data class BootSetStatus(
     val firmwareIndex: Int?,
     val scmiInferredIndex: Int? = null,
     val scmiInferenceSummary: String? = null,
+    val scmiAmbiguousAcrossDriftModels: Boolean = false,
 ) {
     /** Firmware cleared SDAM2 to 0 on reboot right after the user explicitly restored Set 1. */
     val stockResetToZeroAfterSet1: Boolean

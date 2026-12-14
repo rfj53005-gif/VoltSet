@@ -117,6 +117,15 @@ if [ "${2:-}" = "power_sample" ]; then
     exit 0
 fi
 
+existing_debugfs_has_pmic_regmap() {
+    local mp
+    [ -r /sys/kernel/debug/regmap/0-06/data ] && [ -r /sys/kernel/debug/regmap/0-08/data ] && return 0
+    for mp in $(awk '$3 == "debugfs" { print $2 }' /proc/mounts 2>/dev/null || true); do
+        [ -r "$mp/regmap/0-06/data" ] && [ -r "$mp/regmap/0-08/data" ] && return 0
+    done
+    return 1
+}
+
 existing_debugfs_has_adj() {
     local mp hit
     [ -e /sys/kernel/debug/qcom_voltage_adj/get_overrides ] && return 0
@@ -1289,6 +1298,16 @@ case "$action" in
     power_stream)
         [ "$#" -le 1 ] || die "power_stream 参数无效"
         helper=$(install_native_helper vsetqpt) || die "无法部署 QPT 采样程序"
+        if is_sm8850; then
+            VOLTSET_PMIC_VOLT=1
+            export VOLTSET_PMIC_VOLT
+            if [ "${VOLTSET_PRIVATE_NS:-0}" != 1 ] && ! existing_debugfs_has_pmic_regmap &&
+                ns_helper=$(install_native_helper vsetns 2>/dev/null); then
+                VOLTSET_PRIVATE_NS=1
+                export VOLTSET_PRIVATE_NS
+                exec "$ns_helper" "$helper" "$root/qpt.lock" "$@"
+            fi
+        fi
         exec "$helper" "$root/qpt.lock" "$@"
         ;;
     status|quick_status|set_override|save_baseline|reboot) needs_debugfs=1 ;;

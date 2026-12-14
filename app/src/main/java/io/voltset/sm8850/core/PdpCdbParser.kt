@@ -138,25 +138,22 @@ object PdpCdbParser {
         val doc = CfdbReader.parse(bytes, label = "pdp_cdb", maxEntryCount = 4096)
 
         var overrideSetId: Int? = null
-        var clus0Blob: ByteArray? = null
-        var clus1Blob: ByteArray? = null
-
         for (entry in doc.entries) {
-            when (entry.hash) {
-                HASH_OVERRIDE -> if (entry.type == 0) {
-                    overrideSetId = entry.valueOrOffset.toInt()
-                }
-                HASH_CLUS0 -> if (entry.type == 2) {
-                    clus0Blob = doc.sliceBlob(entry)
-                }
-                HASH_CLUS1 -> if (entry.type == 2) {
-                    clus1Blob = doc.sliceBlob(entry)
-                }
+            if (entry.hash == HASH_OVERRIDE && entry.type == 0) {
+                overrideSetId = entry.valueOrOffset.toInt()
             }
         }
 
-        val clus0Records = clus0Blob?.let(::parseRecords) ?: emptyList()
-        val clus1Records = clus1Blob?.let(::parseRecords) ?: emptyList()
+        fun readCluster(hash: UInt, label: String): List<RawVoltageRecord> {
+            val entries = doc.entries.filter { it.hash == hash }
+            require(entries.size == 1 && entries[0].type == 2) {
+                "$label OEM Set 表缺失或布局未识别"
+            }
+            return parseRecords(doc.sliceBlob(entries[0]), label)
+        }
+
+        val clus0Records = readCluster(HASH_CLUS0, "PDP0")
+        val clus1Records = readCluster(HASH_CLUS1, "PDP1")
 
         val observedIds = (clus0Records.asSequence().map { it.setId } +
             clus1Records.asSequence().map { it.setId } +
@@ -182,25 +179,31 @@ object PdpCdbParser {
         )
     }
 
-    private fun parseRecords(blob: ByteArray): List<RawVoltageRecord> {
+    private fun parseRecords(blob: ByteArray, label: String): List<RawVoltageRecord> {
         val out = mutableListOf<RawVoltageRecord>()
         var pos = 0
         while (pos + RECORD_SIZE <= blob.size) {
             val setId = CfdbReader.u32Le(blob, pos).toInt()
             if (setId == 0) break
+            require(setId > 0) { "$label OEM Set 编号无法识别（偏移 $pos）" }
             val modeCode = blob[pos + 4].toInt() and 0xFF
+            val mode = AdjustMode.fromCode(modeCode)
+            require(mode != AdjustMode.UNKNOWN) { "$label OEM Set 条目模式无法识别（偏移 $pos，mode=$modeCode）" }
             val value = CfdbReader.u32Le(blob, pos + 5).toLong()
             val cxMv = CfdbReader.i16Le(blob, pos + 9)
             val mxMv = CfdbReader.i16Le(blob, pos + 11)
             out += RawVoltageRecord(
                 setId = setId,
-                mode = AdjustMode.fromCode(modeCode),
+                mode = mode,
                 rawModeCode = modeCode,
                 value = value,
                 cxMv = cxMv,
                 mxMv = mxMv,
             )
             pos += RECORD_SIZE
+        }
+        require(out.isNotEmpty() && (pos until blob.size).all { blob[it] == 0.toByte() }) {
+            "$label OEM Set 表为空或包含无法识别的记录尾部"
         }
         return out
     }

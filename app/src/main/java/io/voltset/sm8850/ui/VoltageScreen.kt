@@ -71,8 +71,13 @@ import io.voltset.sm8850.core.BaselineSource
 import io.voltset.sm8850.core.ClusterHardwareLimits
 import io.voltset.sm8850.core.ClusterVoltageStats
 import io.voltset.sm8850.core.CprhDriftAssessment
+import io.voltset.sm8850.core.CpuCoreStatus
 import io.voltset.sm8850.core.DeviceSnapshot
+import io.voltset.sm8850.core.LiveRailVoltages
+import io.voltset.sm8850.core.PerCoreVoltage
 import io.voltset.sm8850.core.QptInstantPower
+import io.voltset.sm8850.core.QptPowerParser
+import io.voltset.sm8850.core.RailVoltage
 import io.voltset.sm8850.core.SavedSetPowerRecord
 import io.voltset.sm8850.core.ScmiDataSource
 import io.voltset.sm8850.core.ScmiPlanParser
@@ -87,6 +92,7 @@ internal fun VoltageScreen(
     onSelectClusterFilter: (Int?) -> Unit,
     onCaptureBaseline: () -> Unit,
     onToggleQptMonitor: () -> Unit,
+    onToggleOverlayMonitor: () -> Unit,
     onResetQptSession: () -> Unit,
     onSavePowerRecord: () -> Unit,
     onDeletePowerRecord: (Int) -> Unit,
@@ -131,13 +137,16 @@ internal fun VoltageScreen(
             )
         }
 
-        if (snapshot.systemProbe.qptRails.isNotEmpty() || state.savedPowerRecords.isNotEmpty()) {
+        if (snapshot.systemProbe.qptRails.isNotEmpty() || snapshot.isSm8850 || state.savedPowerRecords.isNotEmpty()) {
             item(key = "qpt_power") {
                 Box(Modifier.padding(top = 12.dp)) {
                     QptPowerCard(
                         state = state,
+                        rows = rows,
+                        isSm8850 = snapshot.isSm8850,
                         bootSetId = snapshot.bootCpussIndex,
                         onToggleMonitor = onToggleQptMonitor,
+                        onToggleOverlay = onToggleOverlayMonitor,
                         onResetSession = onResetQptSession,
                         onSaveRecord = onSavePowerRecord,
                         onDeleteRecord = onDeletePowerRecord,
@@ -173,6 +182,9 @@ internal fun VoltageScreen(
                             limits0 = snapshot.pdpHardwareLimits?.clus0,
                             limits1 = snapshot.pdpHardwareLimits?.clus1,
                             selectedClusterFilter = state.selectedClusterFilter,
+                            liveVoltages = state.liveVoltages,
+                            liveCpu0FreqKhz = state.liveCpu0FreqKhz,
+                            liveCpu1FreqKhz = state.liveCpu1FreqKhz,
                         )
                     }
                 }
@@ -661,11 +673,19 @@ private fun VoltageRowItem(
     }
 }
 
+private enum class TelemetryChartMode(val label: String) {
+    VOLTAGE("核心电压曲线"),
+    POWER("硬件功耗曲线"),
+}
+
 @Composable
 private fun QptPowerCard(
     state: VoltSetUiState,
+    rows: List<VoltageDiffRow>,
+    isSm8850: Boolean,
     bootSetId: Int?,
     onToggleMonitor: () -> Unit,
+    onToggleOverlay: () -> Unit,
     onResetSession: () -> Unit,
     onSaveRecord: () -> Unit,
     onDeleteRecord: (Int) -> Unit,
@@ -674,6 +694,13 @@ private fun QptPowerCard(
     val semantic = LocalVoltSetColors.current
     val instant = state.qptInstant
     val session = state.qptSession
+    val liveVoltages = state.liveVoltages
+    val canStartMonitor = state.snapshot?.systemProbe?.qptRails?.isNotEmpty() == true || isSm8850
+    val hasVoltageHistory = remember(state.qptHistory) {
+        state.qptHistory.any { it.voltages?.apc0?.isActive == true || it.voltages?.apc1?.isActive == true }
+    }
+    var chartMode by rememberSaveable { mutableStateOf(TelemetryChartMode.VOLTAGE) }
+    val effectiveChartMode = if (hasVoltageHistory) chartMode else TelemetryChartMode.POWER
     val records = remember(state.savedPowerRecords) {
         state.savedPowerRecords.values.sortedBy { it.setId }
     }
@@ -699,7 +726,7 @@ private fun QptPowerCard(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = "硬件实时功耗 (QPT)",
+                        text = if (isSm8850) "实时核心电压与功耗" else "硬件实时功耗 (QPT)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
@@ -707,9 +734,16 @@ private fun QptPowerCard(
                         session != null -> buildString {
                             append("已采样 ${session.sampleCount} 次 · ${session.elapsedSec.roundToInt()}s")
                             bootSetId?.let { append(" · Set $it") }
-                            instant?.cpuTempC?.let { append(String.format(Locale.US, " · %.1f°C", it)) }
+                            state.liveTempC?.let { append(String.format(Locale.US, " · %.1f°C", it)) }
+                            if (state.overlayMonitoring) append(" · 悬浮窗开启")
                         }
-                        state.qptMonitoring -> "正在等待首次双点采样…"
+                        liveVoltages != null -> buildString {
+                            append("PMIC 实测电压已就绪")
+                            state.liveTempC?.let { append(String.format(Locale.US, " · %.1f°C", it)) }
+                            append(" · 等待功耗双点采样…")
+                        }
+                        state.qptMonitoring -> "正在连接 PMIC / QPT 实时采样…"
+                        isSm8850 -> "PMIC 只读实时闭环电压 + QPT 硬件功耗 · 仅监测时运行"
                         else -> "每秒读取硬件能量计数器 · 仅监测时运行"
                     }
                     Text(
@@ -718,17 +752,44 @@ private fun QptPowerCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (state.qptMonitoring) {
-                    OutlinedButton(onClick = onToggleMonitor) {
+                    OutlinedButton(
+                        onClick = onToggleMonitor,
+                        modifier = Modifier.weight(1f),
+                    ) {
                         Text("停止监测")
                     }
                 } else {
                     Button(
                         onClick = onToggleMonitor,
-                        enabled = state.snapshot?.systemProbe?.qptRails?.isNotEmpty() == true,
+                        enabled = canStartMonitor,
+                        modifier = Modifier.weight(1f),
                     ) {
                         Text("开始监测")
+                    }
+                }
+                if (canStartMonitor) {
+                    if (state.overlayMonitoring) {
+                        Button(
+                            onClick = onToggleOverlay,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("关闭悬浮窗")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onToggleOverlay,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("悬浮窗")
+                        }
                     }
                 }
             }
@@ -748,7 +809,26 @@ private fun QptPowerCard(
                 }
             }
 
+            if (liveVoltages != null) {
+                LiveVoltageSection(
+                    voltages = liveVoltages,
+                    coreStatuses = state.liveCoreStatuses,
+                    cpu0FreqKhz = state.liveCpu0FreqKhz,
+                    cpu1FreqKhz = state.liveCpu1FreqKhz,
+                    gpuFreqHz = state.liveGpuFreqHz,
+                    rows = rows,
+                )
+            }
+
             if (instant != null || state.qptMonitoring) {
+                if (liveVoltages != null) {
+                    Text(
+                        text = "硬件实时功耗 (QPT)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -756,13 +836,13 @@ private fun QptPowerCard(
                     QptRailBox(
                         title = "中核 cpu-m",
                         powerMw = instant?.cpuMidMw,
-                        freqText = instant?.cpu0FreqKhz?.takeIf { it > 0 }?.let { "${it / 1000} MHz" },
+                        freqText = state.liveCpu0FreqKhz.takeIf { it > 0 }?.let { "${it / 1000} MHz" },
                         modifier = Modifier.weight(1f),
                     )
                     QptRailBox(
                         title = "大核 cpu-l",
                         powerMw = instant?.cpuLargeMw,
-                        freqText = instant?.cpu1FreqKhz?.takeIf { it > 0 }?.let { "${it / 1000} MHz" },
+                        freqText = state.liveCpu1FreqKhz.takeIf { it > 0 }?.let { "${it / 1000} MHz" },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -773,20 +853,37 @@ private fun QptPowerCard(
                     QptRailBox(
                         title = "GPU",
                         powerMw = instant?.gpuMw,
-                        freqText = instant?.gpuFreqHz?.takeIf { it > 0L }?.let { "${it / 1_000_000L} MHz" },
+                        freqText = state.liveGpuFreqHz.takeIf { it > 0L }?.let { "${it / 1_000_000L} MHz" },
                         modifier = Modifier.weight(1f),
                     )
                     QptRailBox(
                         title = "CPU 合计",
                         powerMw = instant?.cpuTotalMw,
                         freqText = instant?.nspMw?.takeIf { it >= 1.0 }?.let { "NSP ${it.roundToInt()} mW" }
-                            ?: instant?.cpuTempC?.let { String.format(Locale.US, "SoC %.1f°C", it) },
+                            ?: state.liveTempC?.let { String.format(Locale.US, "SoC %.1f°C", it) },
                         highlighted = true,
                         modifier = Modifier.weight(1f),
                     )
                 }
                 if (state.qptHistory.size >= 2) {
-                    QptSparkline(history = state.qptHistory)
+                    if (hasVoltageHistory) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            CurveModePill(
+                                text = TelemetryChartMode.VOLTAGE.label,
+                                selected = effectiveChartMode == TelemetryChartMode.VOLTAGE,
+                                onClick = { chartMode = TelemetryChartMode.VOLTAGE },
+                            )
+                            CurveModePill(
+                                text = TelemetryChartMode.POWER.label,
+                                selected = effectiveChartMode == TelemetryChartMode.POWER,
+                                onClick = { chartMode = TelemetryChartMode.POWER },
+                            )
+                        }
+                    }
+                    when (effectiveChartMode) {
+                        TelemetryChartMode.VOLTAGE -> LiveVoltageSparkline(history = state.qptHistory)
+                        TelemetryChartMode.POWER -> QptSparkline(history = state.qptHistory)
+                    }
                 }
             }
 
@@ -807,6 +904,19 @@ private fun QptPowerCard(
                             style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
                             fontWeight = FontWeight.Medium,
                         )
+                        if (session.avgApc0Mv != null || session.avgApc1Mv != null || session.avgGfxMv != null) {
+                            val avgVoltParts = buildList {
+                                session.avgApc0Mv?.let { add("小核 $it mV") }
+                                session.avgApc1Mv?.let { add("大核 $it mV") }
+                                session.avgGfxMv?.let { add("GPU $it mV") }
+                            }.joinToString(" · ")
+                            Text(
+                                text = "活跃均压（PMIC 实测）：$avgVoltParts",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                color = semantic.goodAccent,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -817,7 +927,7 @@ private fun QptPowerCard(
                             }
                             OutlinedButton(
                                 onClick = onSaveRecord,
-                                enabled = bootSetId != null && session.sampleCount >= 3,
+                                enabled = bootSetId != null && session.sampleCount >= 3 && session.avgCpuTotalMw != null,
                             ) {
                                 Text(bootSetId?.let { "记录为 Set $it 均功耗" } ?: "档位待确认")
                             }
@@ -852,6 +962,439 @@ private fun QptPowerCard(
                     }
                 }
             }
+        }
+    }
+}
+
+private enum class LiveVoltageViewMode(val label: String) {
+    PER_CORE("8 核分开"),
+    BY_CLUSTER("按簇汇总"),
+}
+
+@Composable
+private fun LiveVoltageSection(
+    voltages: LiveRailVoltages,
+    coreStatuses: List<CpuCoreStatus>,
+    cpu0FreqKhz: Int,
+    cpu1FreqKhz: Int,
+    gpuFreqHz: Long,
+    rows: List<VoltageDiffRow>,
+) {
+    val semantic = LocalVoltSetColors.current
+    var viewMode by rememberSaveable { mutableStateOf(LiveVoltageViewMode.PER_CORE) }
+    val perCore = remember(voltages, coreStatuses, cpu0FreqKhz, cpu1FreqKhz) {
+        QptPowerParser.buildPerCoreVoltages(voltages, coreStatuses, cpu0FreqKhz, cpu1FreqKhz)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "实时核心电压 · PMIC 实测（闭环）",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (opt in LiveVoltageViewMode.entries) {
+                    CurveModePill(
+                        text = opt.label,
+                        selected = viewMode == opt,
+                        onClick = { viewMode = opt },
+                    )
+                }
+            }
+        }
+
+        when (viewMode) {
+            LiveVoltageViewMode.PER_CORE -> {
+                val perfCores = perCore.filter { it.domain == 0 }
+                val primeCores = perCore.filter { it.domain == 1 }
+                ClusterCoreVoltageGroup(
+                    header = "性能核 CPU0–5 · APC0",
+                    freqKhz = cpu0FreqKhz,
+                    rail = voltages.apc0,
+                    scmiPlannedMv = QptPowerParser.matchScmiVoltageMv(rows, 0, cpu0FreqKhz),
+                    cores = perfCores,
+                    accentColor = semantic.goodAccent,
+                )
+                ClusterCoreVoltageGroup(
+                    header = "超大核 CPU6–7 · APC1",
+                    freqKhz = cpu1FreqKhz,
+                    rail = voltages.apc1,
+                    scmiPlannedMv = QptPowerParser.matchScmiVoltageMv(rows, 1, cpu1FreqKhz),
+                    cores = primeCores,
+                    accentColor = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "SM8850 硬件为双簇共享供电（CPU0–5 共用 APC0，CPU6–7 共用 APC1），同簇在线核心电压一致。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            LiveVoltageViewMode.BY_CLUSTER -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LiveCoreVoltageBox(
+                        title = "小核 CPU0–5 · APC0",
+                        rail = voltages.apc0,
+                        freqText = cpu0FreqKhz.takeIf { it > 0 }?.let { formatFreqMhz(it.toLong()) } ?: "休眠",
+                        scmiPlannedMv = QptPowerParser.matchScmiVoltageMv(rows, 0, cpu0FreqKhz),
+                        accentColor = semantic.goodAccent,
+                        modifier = Modifier.weight(1f),
+                    )
+                    LiveCoreVoltageBox(
+                        title = "大核 CPU6–7 · APC1",
+                        rail = voltages.apc1,
+                        freqText = cpu1FreqKhz.takeIf { it > 0 }?.let { formatFreqMhz(it.toLong()) } ?: "休眠",
+                        scmiPlannedMv = QptPowerParser.matchScmiVoltageMv(rows, 1, cpu1FreqKhz),
+                        accentColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        val secondaryChips = buildList {
+            voltages.gfx?.let { g ->
+                val freqSuffix = if (g.isActive && gpuFreqHz > 0L) " · ${gpuFreqHz / 1_000_000L}M" else ""
+                val text = if (g.isActive) "GPU ${g.validMv} mV$freqSuffix" else "GPU 休眠 (设定 ${g.setMv})"
+                add(text to g.isActive)
+            }
+            voltages.amx0?.let { r ->
+                add((if (r.isActive) "AMX0 ${r.validMv} mV" else "AMX0 休眠") to r.isActive)
+            }
+            voltages.amx1?.let { r ->
+                add((if (r.isActive) "AMX1 ${r.validMv} mV" else "AMX1 休眠") to r.isActive)
+            }
+            voltages.cx?.let { r ->
+                add((if (r.isActive) "CX ${r.validMv} mV" else "CX 休眠") to r.isActive)
+            }
+            voltages.mx?.let { r ->
+                add((if (r.isActive) "MX ${r.validMv} mV" else "MX 休眠") to r.isActive)
+            }
+        }
+        if (secondaryChips.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for ((label, active) in secondaryChips) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                            fontFamily = FontFamily.Monospace,
+                            color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClusterCoreVoltageGroup(
+    header: String,
+    freqKhz: Int,
+    rail: RailVoltage?,
+    scmiPlannedMv: Int?,
+    cores: List<PerCoreVoltage>,
+    accentColor: Color,
+) {
+    val semantic = LocalVoltSetColors.current
+    val freqLabel = if (rail?.isActive == true && freqKhz > 0) formatFreqMhz(freqKhz.toLong()) else "休眠"
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "$header · $freqLabel",
+                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = if (rail?.isActive == true) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (rail != null && rail.isActive && scmiPlannedMv != null) {
+                val delta = rail.validMv - scmiPlannedMv
+                val (pillBg, pillFg, pillText) = when {
+                    delta < 0 -> Triple(semantic.goodContainer, semantic.onGoodContainer, "SCMI $scmiPlannedMv · 闭环 $delta mV")
+                    delta > 0 -> Triple(semantic.warnContainer, semantic.onWarnContainer, "SCMI $scmiPlannedMv · +$delta mV")
+                    else -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "SCMI $scmiPlannedMv · 贴上限")
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(pillBg)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = pillText,
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        fontWeight = FontWeight.SemiBold,
+                        color = pillFg,
+                    )
+                }
+            } else if (rail != null && !rail.isActive) {
+                Text(
+                    text = "上次设定 ${rail.setMv} mV",
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (pair in cores.chunked(2)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for (core in pair) {
+                        CoreVoltageCell(
+                            core = core,
+                            accentColor = accentColor,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (pair.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CoreVoltageCell(
+    core: PerCoreVoltage,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val semantic = LocalVoltSetColors.current
+    val powered = core.isPowered
+    val loadText = when {
+        !core.online -> "离线"
+        !powered -> "休眠"
+        core.loadPct != null -> "${core.loadPct}%"
+        else -> "空闲"
+    }
+    val mvText = when {
+        core.activeMv != null -> "${core.activeMv} mV"
+        !core.online -> "离线"
+        else -> "休眠断电"
+    }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = if (powered) BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)) else null,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "CPU ${core.coreId}",
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = loadText,
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                    fontFamily = FontFamily.Monospace,
+                    color = if (powered && (core.loadPct ?: 0) >= 70) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                text = mvText,
+                style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                fontWeight = FontWeight.Bold,
+                color = if (powered) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (core.online && core.loadPct != null) {
+                val frac = (core.loadPct / 100f).coerceIn(0.03f, 1f)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(semantic.trackBackground),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(frac)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (powered) accentColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)),
+                    )
+                }
+            } else if (!powered && core.setMv != null) {
+                Text(
+                    text = "设定 ${core.setMv} mV",
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveCoreVoltageBox(
+    title: String,
+    rail: RailVoltage?,
+    freqText: String,
+    scmiPlannedMv: Int?,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val semantic = LocalVoltSetColors.current
+    val isActive = rail?.isActive == true
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = if (isActive) BorderStroke(1.dp, accentColor.copy(alpha = 0.4f)) else null,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = when {
+                    rail == null -> "-- mV"
+                    rail.isActive -> "${rail.validMv} mV"
+                    else -> "休眠断电"
+                },
+                style = MaterialTheme.typography.titleLarge.merge(TabularStyle),
+                fontWeight = FontWeight.Bold,
+                color = if (isActive) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = if (rail != null && !rail.isActive) {
+                    "上次设定 ${rail.setMv} mV"
+                } else {
+                    freqText
+                },
+                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (rail != null && rail.isActive && scmiPlannedMv != null) {
+                val delta = rail.validMv - scmiPlannedMv
+                val (pillBg, pillFg, pillText) = when {
+                    delta < 0 -> Triple(semantic.goodContainer, semantic.onGoodContainer, "SCMI $scmiPlannedMv · 闭环 $delta mV")
+                    delta > 0 -> Triple(semantic.warnContainer, semantic.onWarnContainer, "SCMI $scmiPlannedMv · +$delta mV")
+                    else -> Triple(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurfaceVariant, "SCMI $scmiPlannedMv · 贴上限")
+                }
+                Box(
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(pillBg)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = pillText,
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        fontWeight = FontWeight.SemiBold,
+                        color = pillFg,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveVoltageSparkline(history: List<QptInstantPower>) {
+    val apc0Vals = history.map { it.voltages?.apc0?.activeMv?.toDouble() }
+    val apc1Vals = history.map { it.voltages?.apc1?.activeMv?.toDouble() }
+    val allActive = (apc0Vals + apc1Vals).filterNotNull()
+    val rawMin = allActive.minOrNull() ?: 450.0
+    val rawMax = allActive.maxOrNull() ?: 900.0
+    val minMv = ((rawMin - 20.0).coerceAtLeast(400.0))
+    val maxMv = maxOf(rawMax + 20.0, minMv + 60.0)
+    val apc0Color = LocalVoltSetColors.current.goodAccent
+    val apc1Color = MaterialTheme.colorScheme.primary
+    val gridColor = LocalVoltSetColors.current.subtleBorder
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("小核 APC0", style = MaterialTheme.typography.labelSmall, color = apc0Color, fontWeight = FontWeight.SemiBold)
+                Text("大核 APC1", style = MaterialTheme.typography.labelSmall, color = apc1Color, fontWeight = FontWeight.SemiBold)
+            }
+            Text(
+                text = "实测 ${rawMin.roundToInt()}–${rawMax.roundToInt()} mV",
+                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(78.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+        ) {
+            drawLine(gridColor, Offset(0f, size.height * 0.5f), Offset(size.width, size.height * 0.5f), 1.dp.toPx())
+            fun plotNullable(values: List<Double?>, color: Color) {
+                if (values.size < 2) return
+                val step = size.width / (values.size - 1).coerceAtLeast(1)
+                val path = Path()
+                var penDown = false
+                values.forEachIndexed { i, v ->
+                    if (v == null) {
+                        penDown = false
+                    } else {
+                        val x = i * step
+                        val frac = ((v - minMv) / (maxMv - minMv)).toFloat().coerceIn(0f, 1f)
+                        val y = size.height - frac * size.height
+                        if (!penDown) {
+                            path.moveTo(x, y)
+                            penDown = true
+                        } else {
+                            path.lineTo(x, y)
+                        }
+                    }
+                }
+                drawPath(path, color = color, style = Stroke(width = 2.2.dp.toPx()))
+            }
+            plotNullable(apc1Vals, apc1Color)
+            plotNullable(apc0Vals, apc0Color)
         }
     }
 }
@@ -1045,6 +1588,9 @@ private fun CpuVoltageCurveCard(
     limits0: ClusterHardwareLimits?,
     limits1: ClusterHardwareLimits?,
     selectedClusterFilter: Int?,
+    liveVoltages: LiveRailVoltages? = null,
+    liveCpu0FreqKhz: Int = 0,
+    liveCpu1FreqKhz: Int = 0,
 ) {
     val semantic = LocalVoltSetColors.current
     var localCluster by rememberSaveable { mutableIntStateOf(0) }
@@ -1054,6 +1600,27 @@ private fun CpuVoltageCurveCard(
     }
     if (clusterRows.size < 2) return
     val limits = if (activeCluster == 0) limits0 else limits1
+    val liveRail = if (activeCluster == 0) liveVoltages?.apc0 else liveVoltages?.apc1
+    val liveFreqKhz = if (activeCluster == 0) liveCpu0FreqKhz else liveCpu1FreqKhz
+    val liveActiveMv = liveRail?.activeMv
+    val liveRowIndex = remember(clusterRows, liveFreqKhz) {
+        if (liveFreqKhz <= 0) {
+            null
+        } else {
+            val target = liveFreqKhz.toLong()
+            var bestIdx = -1
+            var bestDiff = Long.MAX_VALUE
+            clusterRows.forEachIndexed { idx, row ->
+                val d = kotlin.math.abs(row.freqKhz - target)
+                if (d < bestDiff) {
+                    bestDiff = d
+                    bestIdx = idx
+                }
+            }
+            bestIdx.takeIf { it >= 0 && bestDiff <= 15_000L }
+        }
+    }
+    val liveMarkerColor = Color(0xFF0EA5E9)
 
     val hasBaseline = remember(clusterRows) { clusterRows.count { it.baselineMv != null } >= 2 }
     val hasDelta = remember(clusterRows) { clusterRows.count { it.deltaMv != null } >= 2 }
@@ -1211,7 +1778,10 @@ private fun CpuVoltageCurveCard(
                 when (effectiveMode) {
                     CpuCurveMode.VF -> {
                         if (hasBaseline) CurveLegendItem(color = baselineColor, label = "原厂基线")
-                        CurveLegendItem(color = activeColor, label = "当前电压")
+                        CurveLegendItem(color = activeColor, label = "当前计划")
+                        if (liveActiveMv != null && liveRowIndex != null) {
+                            CurveLegendItem(color = liveMarkerColor, label = "PMIC 实测 ($liveActiveMv mV)")
+                        }
                     }
                     CpuCurveMode.DELTA -> {
                         CurveLegendItem(color = baselineColor, label = "基线 0 mV", dashed = true)
@@ -1220,7 +1790,10 @@ private fun CpuVoltageCurveCard(
                     CpuCurveMode.LIMITS -> {
                         CurveLegendItem(color = limitColor.copy(alpha = 0.28f), label = "硬件限位 [floor, ceil]", band = true)
                         if (hasBaseline) CurveLegendItem(color = baselineColor, label = "原厂基线")
-                        CurveLegendItem(color = activeColor, label = "当前电压")
+                        CurveLegendItem(color = activeColor, label = "当前计划")
+                        if (liveActiveMv != null && liveRowIndex != null) {
+                            CurveLegendItem(color = liveMarkerColor, label = "PMIC 实测 ($liveActiveMv mV)")
+                        }
                     }
                 }
             }
@@ -1392,6 +1965,7 @@ private fun CpuVoltageCurveCard(
                             series.rawBase.forEach { add(it.second) }
                             series.fitCur.forEach { add(it.second) }
                             series.fitBase.forEach { add(it.second) }
+                            if (liveActiveMv != null && liveRowIndex != null) add(liveActiveMv.toFloat())
                         }
                         CpuCurveMode.DELTA -> {
                             add(0f)
@@ -1403,6 +1977,7 @@ private fun CpuVoltageCurveCard(
                             series.rawBase.forEach { add(it.second) }
                             series.fitFloor.forEach { add(it.second) }
                             series.fitCeil.forEach { add(it.second) }
+                            if (liveActiveMv != null && liveRowIndex != null) add(liveActiveMv.toFloat())
                         }
                     }
                 }
@@ -1563,6 +2138,23 @@ private fun CpuVoltageCurveCard(
                             val r = 4.6.dp.toPx()
                             drawCircle(color = surfaceColor, radius = r + 1.3.dp.toPx(), center = pt)
                             drawCircle(color = activeColor, radius = r, center = pt)
+                        }
+                        if (liveActiveMv != null && liveRowIndex != null) {
+                            val livePt = Offset(xOf(liveActiveMv.toFloat()), yOf(liveRowIndex))
+                            curRealPts.firstOrNull { it.first == liveRowIndex }?.second?.let { planPt ->
+                                drawLine(
+                                    color = liveMarkerColor.copy(alpha = 0.7f),
+                                    start = livePt,
+                                    end = planPt,
+                                    strokeWidth = 1.6.dp.toPx(),
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx())),
+                                )
+                            }
+                            val outerR = 7.5.dp.toPx()
+                            val innerR = 4.2.dp.toPx()
+                            drawCircle(color = liveMarkerColor.copy(alpha = 0.24f), radius = outerR, center = livePt)
+                            drawCircle(color = surfaceColor, radius = innerR + 1.4.dp.toPx(), center = livePt)
+                            drawCircle(color = liveMarkerColor, radius = innerR, center = livePt)
                         }
                     }
 
@@ -1737,6 +2329,11 @@ private fun CpuStressCard(
                             state.cpuStressAvgPowerMw?.let { add("CPU 均功耗 ${it.roundToInt()} mW") }
                             if ((state.cpuStressAvgCpu0Mhz ?: 0) > 0 || (state.cpuStressAvgCpu1Mhz ?: 0) > 0) {
                                 add("均频 ${state.cpuStressAvgCpu0Mhz ?: 0}/${state.cpuStressAvgCpu1Mhz ?: 0} MHz")
+                            }
+                            if (state.cpuStressRunning && state.liveVoltages != null) {
+                                val v0 = state.liveVoltages.apc0?.activeMv?.let { "${it}" } ?: "--"
+                                val v1 = state.liveVoltages.apc1?.activeMv?.let { "${it}" } ?: "休眠"
+                                add("实时压 $v0/$v1 mV")
                             }
                         }.joinToString(" · ")
                         if (qptLine.isNotEmpty()) {

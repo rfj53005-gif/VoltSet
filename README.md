@@ -1,4 +1,4 @@
-# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.6`)
+# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.9`)
 
 面向 **Qualcomm Snapdragon 8 Elite Gen 5 (`SM8850` / 6.12 Android 16)** 的纯本地 Root 降压、硬件限位分析、功耗监测与稳定性验证工具，同时提供 **Android 客户端 (Jetpack Compose)** 与 **KernelSU WebUI 模块 (`voltset-sm8850-ksu`)**。
 
@@ -7,7 +7,26 @@
 
 ---
 
-## 核心功能 (`v0.6.6`)
+## v0.6.9 变更
+
+- Android 和 KernelSU WebUI：SCMI 无法唯一识别运行档位时明确标注，不再仅凭该结果提示重启（#6）。
+- SDAM 显示 Set 1、但 SCMI 仍指向降压档时，可以手动重新暂存 Set 1。是否恢复要在重启后核对；矛盾数据不能保存为原厂基线（#3、#5）。
+- 区分可识别的零偏移档位和无法解析的调压表；零偏移候选并列时不再用提示值确认档位（#2、#8）。
+- 明确 SM8750 SCMI 只读监测与 CPU OEM Set 调压的支持范围（#4）。
+
+## CPU 调压支持范围
+
+| 设备 / 状态 | 结论 |
+|---|---|
+| SM8850，且固件提供有效的 OEM Set 调压表及对应内核接口 | 以应用中的兼容性报告为准；支持读取 SCMI 不代表档位已生效。 |
+| SM8750（例如红魔 10 / NX789J） | 不在本项目的 CPU OEM Set 调压支持范围内。包中提供的 SM8750 SCMI 模块用于**只读监测**，不会提供 `qcom_voltage_adj` 或新增原厂电压档位。 |
+| 任意平台上没有对应内核接口，或有效调压表确认全为 0 mV | 不要强制切换档位。显示的 Set 编号、可读的 SCMI 或兼容性提示，都不是 CPU 已降压的证据。 |
+
+遇到兼容性问题，请提供设备代号、系统版本、VoltSet 版本及脱敏诊断报告。**无需尝试写入档位或刷入其他机型的固件来复现。**
+
+---
+
+## 核心功能 (`v0.6.9`)
 
 ### 1. CPU OEM Set 1–7 切换与双核簇实时频压解析
 - 通过 `XBL/PDP -> PMK8850 SDAM2 (0x7151) -> pdp_cdb OEM Set 1–7` 实现免刷 `pdp` 分区的官方降压档位切换（切换需重启生效）。
@@ -87,5 +106,5 @@ node --test ksu-module/test/core.test.mjs ksu-module/test/backend.test.mjs
 ### 3. 打包 KernelSU WebUI 模块
 ```bash
 ./scripts/build-ksu-module.sh
-# 输出产物：build/ksu/VoltSet-KSU-v0.6.6.zip（文件名随 version.properties 自动更新）
+# 输出产物：build/ksu/VoltSet-KSU-v0.6.9.zip（文件名随 version.properties 自动更新）
 ```

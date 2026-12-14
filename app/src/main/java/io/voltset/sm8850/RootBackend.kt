@@ -424,6 +424,7 @@ internal class RootBackend(private val context: Context) {
             firmwareIndex = firmwareOverrideIdx,
             scmiInferredIndex = scmiInference.setId,
             scmiInferenceSummary = scmiInference.summary,
+            scmiAmbiguousAcrossDriftModels = scmiInference.ambiguousAcrossDriftModels,
         )
         val activeSet = bootSet.runningIndex?.let { id -> pdpCdb?.sets?.firstOrNull { it.setId == id } }
         val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)

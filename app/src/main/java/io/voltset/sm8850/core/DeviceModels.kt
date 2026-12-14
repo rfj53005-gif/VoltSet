@@ -71,7 +71,17 @@ data class DeviceSnapshot(
 ) {
     val bootCpussIndex: Int? get() = bootSet.runningIndex
 
-    val pendingSetIndex: Int? get() = bootSet.pendingIndex(sdamCpussIndex)
+    val pendingSetIndex: Int?
+        get() = if (!overrideLockedByFirmware && sdamCpussIndex == 1 && bootSet.stagedThisBootIndex == 1 &&
+            scmiDisagreesWithStock
+        ) 1 else bootSet.pendingIndex(sdamCpussIndex)
+
+    /** A distinct SCMI result contradicts treating a stock-looking readback as restored. */
+    val scmiDisagreesWithStock: Boolean
+        get() = bootSet.firmwareIndex == null && (bootSet.scmiInferredIndex?.let { it in 2..7 } == true)
+
+    val needsStockRestage: Boolean
+        get() = sdamCpussIndex == 1 && bootSet.stagedThisBootIndex != 1 && scmiDisagreesWithStock
 
     val pendingReboot: Boolean get() = pendingSetIndex != null
 
@@ -96,13 +106,13 @@ data class DeviceSnapshot(
 
     fun canSelectSet(setId: Int): Boolean =
         setId in 1..7 && canWriteOverrides && sdamCpussIndex != null && sdamGlobalIndex != null &&
-            !overrideLockedByFirmware && setId != sdamCpussIndex &&
+            !overrideLockedByFirmware && (setId != sdamCpussIndex || (setId == 1 && needsStockRestage)) &&
             (setId == 1 || (compatibility.level != CompatibilityLevel.UNSUPPORTED &&
                 pdpCdb?.sets?.any { it.setId == setId } == true))
 
     /** Safe conditions under which live SCMI snapshot represents true unmodified stock mV. */
     val canSaveStockBaseline: Boolean
-        get() = bootCpussIndex == 1 &&
+        get() = bootCpussIndex == 1 && !scmiDisagreesWithStock &&
             (bootSet.firstSdamIndex == 1 || bootSet.stockResetToZeroAfterSet1) &&
             !bootSet.rebootReadbackMismatch &&
             !cdtStatus.key7Enabled &&

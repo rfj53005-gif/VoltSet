@@ -315,6 +315,48 @@ test('inferRunningSetFromScmi matches golden & fallback profiles, breaks ties by
   assert.match(report, /SCMI核对=6\(Pass1\(err=0\.2mV\)\)/);
 });
 
+test('SCMI reports overlapping unshifted and drifted Sets without claiming either is running', () => {
+  const base = [28, 29].flatMap((count, domain) =>
+    Array.from({ length: count }, (_, levelIndex) => ({
+      domain, levelIndex, freqKhz: 384000 + levelIndex * 100000,
+      voltageMv: 600 + levelIndex * 16, exactFormulaMatch: true,
+    }))
+  );
+  const profile5 = (p) => p.domain === 0
+    ? p.levelIndex < 5 ? -4 : -8 - 4 * (p.levelIndex % 4)
+    : p.levelIndex === 0 ? -8 : -12 - 4 * (p.levelIndex % 4);
+  const profile3 = (p) => profile5(p) + (p.levelIndex >= (p.domain === 0 ? 5 : 1) ? 4 : 0);
+  const offsets = { 3: profile3, 5: profile5 };
+  const sets = [3, 5].map((setId) => ({
+    setId, clus0: { isNoOp: false }, clus1: { isNoOp: false },
+    predictedCxOffsetForBin: (domain, freqKhz, levelIndex) => offsets[setId]({ domain, freqKhz, levelIndex }),
+  }));
+  const estimates = Object.fromEntries(sets.map(({ setId }) => [
+    setId,
+    Object.fromEntries([0, 1].map((domain) => [`clus${domain}`, {
+      bins: base.filter((p) => p.domain === domain).map((p) => ({
+        freqKhz: p.freqKhz, estimatedMv: p.voltageMv + offsets[setId](p),
+      })),
+    }])),
+  ]));
+  const cdt = { state: 'STOCK', key7Enabled: false };
+  for (const est of [estimates, {}]) {
+    const infer = (setId, drift, hints = [], profiles = sets) => C.inferRunningSetDetailed(
+      profiles, base.map((p) => ({ ...p, voltageMv: p.voltageMv + offsets[setId](p) + drift })),
+      base, est, cdt, hints
+    );
+    assert.equal(infer(3, 0).setId, 3);
+    assert.equal(infer(5, 0).setId, 5);
+    assert.equal(infer(5, 4, [], [sets[1]]).setId, 5); // Pass 2 only.
+    for (const hints of [[], [3], [5]]) {
+      assert.deepEqual(infer(5, 4, hints), {
+        setId: null, summary: 'SCMI无法区分(无漂移候选3, 漂移候选5[+4/+4mV])',
+        ambiguousAcrossDriftModels: true,
+      });
+    }
+  }
+});
+
 test('SCMI comparison uses the level index as well as the frequency', () => {
   const row = { domain: 0, freqKhz: 384000, levelIndex: 4, voltageMv: 488 };
   const set = {
@@ -559,4 +601,48 @@ test('End-to-end live status snapshot parity (when VOLTSET_LIVE_STATUS_FILE is p
   assert.deepEqual(snap.systemProbe.qptRails, ['cpu-m', 'cpu-l', 'gpu', 'nsp']);
   assert.equal(snap.compatibility.level, 'COMPATIBLE');
   assert.equal(snap.compatibility.passedCount, snap.compatibility.totalCount);
+});
+
+test('pdp_cdb distinguishes explicit zero offsets from missing, empty, or unknown records', () => {
+  function record(set = 1, mode = 3) {
+    const b = Buffer.alloc(13);
+    b.writeUInt32LE(set);
+    b[4] = mode;
+    return b;
+  }
+  function cfdb(blobs) {
+    let pos = 16 + blobs.length * 16;
+    const b = Buffer.alloc(pos + blobs.reduce((n, [_, v]) => n + v.length, 0));
+    b.writeUInt32LE(0x0003dbcf);
+    b.writeUInt32LE(blobs.length, 4);
+    blobs.forEach(([hash, v], i) => {
+      const start = 16 + i * 16;
+      b.writeUInt32LE(hash, start);
+      b.writeUInt32LE(pos, start + 4);
+      b.writeUInt32LE(v.length * 256 + 2, start + 8);
+      v.copy(b, pos);
+      pos += v.length;
+    });
+    return b;
+  }
+  const little = 0x0e675698;
+  const big = 0x7ac09099;
+  const zero = cfdb([[little, record()], [big, record()]]);
+  const decoded = C.parsePdpCdb(zero);
+  assert.ok(decoded.sets.every((s) => s.clus0.isNoOp && s.clus1.isNoOp));
+  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()]])), /PDP1.*布局未识别/);
+  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, record(1, 99)]])), /PDP1.*模式无法识别/);
+  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, Buffer.alloc(13)]])), /PDP1.*表为空/);
+  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, record()], [big, record()]])), /PDP1.*布局未识别/);
+  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, Buffer.concat([record(), Buffer.from([1])])]])), /PDP1.*记录尾部/);
+  const base = Array.from({ length: 12 }, (_, i) => ({
+    domain: i < 6 ? 0 : 1, freqKhz: 384000 + i * 100000, levelIndex: i % 6,
+    voltageMv: 800, exactFormulaMatch: true,
+  }));
+  const cdt = { state: 'STOCK', key7Enabled: false };
+  for (const hints of [[], [1], [7]]) {
+    const result = C.inferRunningSetDetailed(decoded.sets, base, base, {}, cdt, hints);
+    assert.equal(result.setId, null);
+    assert.match(result.summary, /无偏移候选无法区分/);
+  }
 });
