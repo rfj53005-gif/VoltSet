@@ -59,7 +59,7 @@ internal class GpuEditorViewModel(application: Application) : AndroidViewModel(a
         viewModelScope.launch {
             try {
                 val snapshot = backend.readCurrent()
-                val localBaseline = baselineStore.load(snapshot.source.device, snapshot.source.dtbIndex)
+                val localBaseline = baselineStore.load(snapshot)
                 val sameSource = previous.snapshot?.sameSource(snapshot) == true
                 if (!sameSource) {
                     undo.clear()

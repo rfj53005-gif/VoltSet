@@ -1188,7 +1188,9 @@
         const colon = value.indexOf(':');
         if (colon > 0) {
           const rail = value.slice(0, colon).trim();
-          const num = Number(value.slice(colon + 1).trim());
+          const raw = value.slice(colon + 1).trim();
+          if (!/^[0-9]+$/.test(raw)) continue;
+          const num = Number(raw);
           if (rail && !rail.startsWith('debug-') && Number.isFinite(num) && num >= 0) {
             if (key === 'QPT_RAIL') energyUjByRail[rail] = num;
             else powerUwByRail[rail] = num;
@@ -1240,7 +1242,7 @@
 
   function computeQptDelta(prev, curr) {
     const dtNs = curr.timestampNs - prev.timestampNs;
-    if (dtNs < 50000000) return null;
+    if (!Number.isFinite(dtNs) || dtNs < 50000000) return null;
     const railPowerMw = (name) => {
       const e1 = prev.energyUjByRail[name];
       const e2 = curr.energyUjByRail[name];
@@ -1256,8 +1258,9 @@
     const gpuMw = railPowerMw('gpu');
     const nspMw = railPowerMw('nsp');
     if (cpuMidMw === null && cpuLargeMw === null && gpuMw === null && nspMw === null && !curr.voltages) return null;
-    const cpuTotalMw = cpuMidMw === null && cpuLargeMw === null ? null : (cpuMidMw || 0) + (cpuLargeMw || 0);
-    const socTotalMw = (cpuMidMw || 0) + (cpuLargeMw || 0) + (gpuMw || 0) + (nspMw || 0);
+    const cpuTotalMw = cpuMidMw === null || cpuLargeMw === null ? null : cpuMidMw + cpuLargeMw;
+    const socTotalMw = [cpuMidMw, cpuLargeMw, gpuMw, nspMw].some(Number.isFinite)
+      ? (cpuMidMw || 0) + (cpuLargeMw || 0) + (gpuMw || 0) + (nspMw || 0) : null;
     return {
       cpuMidMw,
       cpuLargeMw,
@@ -1288,7 +1291,6 @@
     const metrics = {
       cpuMid: makeMetric(),
       cpuLarge: makeMetric(),
-      cpuTotal: makeMetric(),
       gpu: makeMetric(),
       nsp: makeMetric(),
       cpu0Mhz: makeMetric(),
@@ -1313,33 +1315,44 @@
     };
     const meanOf = (m) => (m.weight > 0 ? m.sum / m.weight : null);
 
+    let completeCpuSamples = 0;
+    const hasCpuPair = (s) =>
+      Number.isFinite(s.dtMs) && s.dtMs > 0 &&
+      Number.isFinite(s.cpuMidMw) && s.cpuMidMw >= 0 &&
+      Number.isFinite(s.cpuLargeMw) && s.cpuLargeMw >= 0;
+
     const addMetrics = (s) => {
       const w = Math.max(s.dtMs || 0, 1);
       totalMs += w;
-      addVal(metrics.cpuMid, s.cpuMidMw, w);
-      addVal(metrics.cpuLarge, s.cpuLargeMw, w);
-      addVal(metrics.cpuTotal, s.cpuTotalMw, w);
+      if (hasCpuPair(s)) {
+        completeCpuSamples++;
+        addVal(metrics.cpuMid, s.cpuMidMw, w);
+        addVal(metrics.cpuLarge, s.cpuLargeMw, w);
+        addVal(metrics.cpu0Mhz, s.cpu0FreqKhz > 0 ? s.cpu0FreqKhz / 1000.0 : null, w);
+        addVal(metrics.cpu1Mhz, s.cpu1FreqKhz > 0 ? s.cpu1FreqKhz / 1000.0 : null, w);
+        addVal(metrics.cpuTempC, s.cpuTempC, w);
+      }
       addVal(metrics.gpu, s.gpuMw, w);
       addVal(metrics.nsp, s.nspMw, w);
-      addVal(metrics.cpu0Mhz, s.cpu0FreqKhz > 0 ? s.cpu0FreqKhz / 1000.0 : null, w);
-      addVal(metrics.cpu1Mhz, s.cpu1FreqKhz > 0 ? s.cpu1FreqKhz / 1000.0 : null, w);
-      addVal(metrics.cpuTempC, s.cpuTempC, w);
     };
 
     const subMetrics = (s) => {
       const w = Math.max(s.dtMs || 0, 1);
       totalMs = Math.max(0, totalMs - w);
-      subVal(metrics.cpuMid, s.cpuMidMw, w);
-      subVal(metrics.cpuLarge, s.cpuLargeMw, w);
-      subVal(metrics.cpuTotal, s.cpuTotalMw, w);
+      if (hasCpuPair(s)) {
+        completeCpuSamples--;
+        subVal(metrics.cpuMid, s.cpuMidMw, w);
+        subVal(metrics.cpuLarge, s.cpuLargeMw, w);
+        subVal(metrics.cpu0Mhz, s.cpu0FreqKhz > 0 ? s.cpu0FreqKhz / 1000.0 : null, w);
+        subVal(metrics.cpu1Mhz, s.cpu1FreqKhz > 0 ? s.cpu1FreqKhz / 1000.0 : null, w);
+        subVal(metrics.cpuTempC, s.cpuTempC, w);
+      }
       subVal(metrics.gpu, s.gpuMw, w);
       subVal(metrics.nsp, s.nspMw, w);
-      subVal(metrics.cpu0Mhz, s.cpu0FreqKhz > 0 ? s.cpu0FreqKhz / 1000.0 : null, w);
-      subVal(metrics.cpu1Mhz, s.cpu1FreqKhz > 0 ? s.cpu1FreqKhz / 1000.0 : null, w);
-      subVal(metrics.cpuTempC, s.cpuTempC, w);
     };
 
     const clearMetrics = () => {
+      completeCpuSamples = 0;
       for (const m of Object.values(metrics)) {
         m.sum = 0;
         m.weight = 0;
@@ -1364,7 +1377,9 @@
         elapsedSec: totalMs / 1000.0,
         avgCpuMidMw: meanOf(metrics.cpuMid),
         avgCpuLargeMw: meanOf(metrics.cpuLarge),
-        avgCpuTotalMw: meanOf(metrics.cpuTotal),
+        avgCpuTotalMw: completeCpuSamples ? meanOf(metrics.cpuMid) + meanOf(metrics.cpuLarge) : null,
+        completeCpuSamples,
+        completeCpuSec: metrics.cpuMid.weight / 1000.0,
         avgGpuMw: meanOf(metrics.gpu),
         avgNspMw: meanOf(metrics.nsp),
         avgCpu0Mhz: avgCpu0MhzRaw !== null ? Math.round(avgCpu0MhzRaw) : 0,
@@ -1392,7 +1407,7 @@
           count++;
           addMetrics(sample);
         }
-        zeroSocStreak = (sample.socTotalMw || 0) <= 0.001 ? zeroSocStreak + 1 : 0;
+        zeroSocStreak = Number.isFinite(sample.socTotalMw) && sample.socTotalMw <= 0.001 ? zeroSocStreak + 1 : 0;
         return snapshot();
       },
       snapshot,
@@ -1421,43 +1436,21 @@
 
   function summarizeQptSession(samples) {
     if (!samples || !samples.length) return null;
-    const totalMs = samples.reduce((acc, s) => acc + Math.max(s.dtMs || 0, 1), 0);
-    const weightedMean = (fn) => {
-      let sum = 0;
-      let weight = 0;
-      for (const s of samples) {
-        const v = fn(s);
-        if (v === null || v === undefined) continue;
-        const w = Math.max(s.dtMs || 0, 1);
-        sum += v * w;
-        weight += w;
-      }
-      return weight > 0 ? sum / weight : null;
-    };
-    const avgCpu0MhzRaw = weightedMean((s) => (s.cpu0FreqKhz > 0 ? s.cpu0FreqKhz / 1000.0 : null));
-    const avgCpu1MhzRaw = weightedMean((s) => (s.cpu1FreqKhz > 0 ? s.cpu1FreqKhz / 1000.0 : null));
-    return {
-      sampleCount: samples.length,
-      elapsedSec: totalMs / 1000.0,
-      avgCpuMidMw: weightedMean((s) => s.cpuMidMw),
-      avgCpuLargeMw: weightedMean((s) => s.cpuLargeMw),
-      avgCpuTotalMw: weightedMean((s) => s.cpuTotalMw),
-      avgGpuMw: weightedMean((s) => s.gpuMw),
-      avgNspMw: weightedMean((s) => s.nspMw),
-      avgCpu0Mhz: avgCpu0MhzRaw !== null ? Math.round(avgCpu0MhzRaw) : 0,
-      avgCpu1Mhz: avgCpu1MhzRaw !== null ? Math.round(avgCpu1MhzRaw) : 0,
-      avgCpuTempC: weightedMean((s) => s.cpuTempC),
-    };
+    const tracker = createQptSessionTracker(0);
+    for (const s of samples) tracker.add(s);
+    return tracker.snapshot();
   }
 
   function buildSavedPowerRecord(setId, stats, recordedAtMs) {
-    if (!stats || stats.avgCpuTotalMw === null || stats.avgCpuTotalMw === undefined) return null;
+    if (!stats || !Number.isInteger(stats.completeCpuSamples) || stats.completeCpuSamples < 3 ||
+        !Number.isFinite(stats.completeCpuSec) || stats.completeCpuSec <= 0 ||
+        ![stats.avgCpuMidMw, stats.avgCpuLargeMw, stats.avgCpuTotalMw].every(Number.isFinite)) return null;
     return {
       setId,
-      sampleCount: stats.sampleCount,
-      elapsedSec: Math.max(1, Math.round(stats.elapsedSec)),
-      avgCpuMidMw: Math.round(stats.avgCpuMidMw || 0),
-      avgCpuLargeMw: Math.round(stats.avgCpuLargeMw || 0),
+      sampleCount: stats.completeCpuSamples,
+      elapsedSec: Math.max(1, Math.round(stats.completeCpuSec)),
+      avgCpuMidMw: Math.round(stats.avgCpuMidMw),
+      avgCpuLargeMw: Math.round(stats.avgCpuLargeMw),
       avgCpuTotalMw: Math.round(stats.avgCpuTotalMw),
       avgGpuMw: Math.round(stats.avgGpuMw || 0),
       avgNspMw: Math.round(stats.avgNspMw || 0),

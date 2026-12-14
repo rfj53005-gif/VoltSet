@@ -89,12 +89,13 @@ data class QptInstantPower(
     val voltages: LiveRailVoltages? = null,
     val coreStatuses: List<CpuCoreStatus> = emptyList(),
 ) {
+    // A missing rail is not an idle rail. Keep the individual reading for live display only.
     val cpuTotalMw: Double?
-        get() = if (cpuMidMw == null && cpuLargeMw == null) {
-            null
-        } else {
-            (cpuMidMw ?: 0.0) + (cpuLargeMw ?: 0.0)
-        }
+        get() = if (dtMs > 0 && cpuMidMw != null && cpuMidMw.isFinite() && cpuMidMw >= 0 &&
+            cpuLargeMw != null && cpuLargeMw.isFinite() && cpuLargeMw >= 0
+        ) cpuMidMw + cpuLargeMw else null
+
+    val hasCpuPair: Boolean get() = cpuTotalMw != null
 
     val socTotalMw: Double?
         get() = if (cpuMidMw == null && cpuLargeMw == null && gpuMw == null && nspMw == null) {
@@ -119,6 +120,8 @@ data class QptSessionStats(
     val avgApc0Mv: Int? = null,
     val avgApc1Mv: Int? = null,
     val avgGfxMv: Int? = null,
+    val completeCpuSamples: Int = 0,
+    val completeCpuSec: Double = 0.0,
 )
 
 /** Saved hardware average power snapshot for a given OEM Set ID, used for Set-to-Set comparison. */
@@ -150,7 +153,7 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
 
     private val cpuMid = WeightedMetric()
     private val cpuLarge = WeightedMetric()
-    private val cpuTotal = WeightedMetric()
+    private var completeCpuSamples = 0
     private val gpu = WeightedMetric()
     private val nsp = WeightedMetric()
     private val cpu0Mhz = WeightedMetric()
@@ -176,7 +179,7 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
         if (maxSamples > 0 && evictionsSinceResync >= maxSamples) {
             resync()
         }
-        zeroSocStreak = if ((sample.socTotalMw ?: 0.0) <= 0.001) zeroSocStreak + 1 else 0
+        zeroSocStreak = if (sample.socTotalMw?.let { it <= 0.001 } == true) zeroSocStreak + 1 else 0
         return buildSnapshot()
     }
 
@@ -204,14 +207,16 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
     private fun addMetrics(sample: QptInstantPower) {
         val w = sample.dtMs.coerceAtLeast(1L)
         totalMs += w
-        cpuMid.add(sample.cpuMidMw, w)
-        cpuLarge.add(sample.cpuLargeMw, w)
-        cpuTotal.add(sample.cpuTotalMw, w)
+        if (sample.hasCpuPair) {
+            completeCpuSamples++
+            cpuMid.add(sample.cpuMidMw, w)
+            cpuLarge.add(sample.cpuLargeMw, w)
+            cpu0Mhz.add(sample.cpu0FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
+            cpu1Mhz.add(sample.cpu1FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
+            cpuTempC.add(sample.cpuTempC, w)
+        }
         gpu.add(sample.gpuMw, w)
         nsp.add(sample.nspMw, w)
-        cpu0Mhz.add(sample.cpu0FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
-        cpu1Mhz.add(sample.cpu1FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
-        cpuTempC.add(sample.cpuTempC, w)
         apc0Mv.add(sample.voltages?.apc0?.activeMv?.toDouble(), w)
         apc1Mv.add(sample.voltages?.apc1?.activeMv?.toDouble(), w)
         gfxMv.add(sample.voltages?.gfx?.activeMv?.toDouble(), w)
@@ -220,14 +225,16 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
     private fun subtractMetrics(sample: QptInstantPower) {
         val w = sample.dtMs.coerceAtLeast(1L)
         totalMs = (totalMs - w).coerceAtLeast(0L)
-        cpuMid.remove(sample.cpuMidMw, w)
-        cpuLarge.remove(sample.cpuLargeMw, w)
-        cpuTotal.remove(sample.cpuTotalMw, w)
+        if (sample.hasCpuPair) {
+            completeCpuSamples--
+            cpuMid.remove(sample.cpuMidMw, w)
+            cpuLarge.remove(sample.cpuLargeMw, w)
+            cpu0Mhz.remove(sample.cpu0FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
+            cpu1Mhz.remove(sample.cpu1FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
+            cpuTempC.remove(sample.cpuTempC, w)
+        }
         gpu.remove(sample.gpuMw, w)
         nsp.remove(sample.nspMw, w)
-        cpu0Mhz.remove(sample.cpu0FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
-        cpu1Mhz.remove(sample.cpu1FreqKhz.takeIf { it > 0 }?.div(1000.0), w)
-        cpuTempC.remove(sample.cpuTempC, w)
         apc0Mv.remove(sample.voltages?.apc0?.activeMv?.toDouble(), w)
         apc1Mv.remove(sample.voltages?.apc1?.activeMv?.toDouble(), w)
         gfxMv.remove(sample.voltages?.gfx?.activeMv?.toDouble(), w)
@@ -236,7 +243,7 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
     private fun clearMetrics() {
         cpuMid.clear()
         cpuLarge.clear()
-        cpuTotal.clear()
+        completeCpuSamples = 0
         gpu.clear()
         nsp.clear()
         cpu0Mhz.clear()
@@ -261,7 +268,9 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
         elapsedSec = totalMs.toDouble() / 1000.0,
         avgCpuMidMw = cpuMid.mean(),
         avgCpuLargeMw = cpuLarge.mean(),
-        avgCpuTotalMw = cpuTotal.mean(),
+        avgCpuTotalMw = cpuMid.mean()?.let { it + checkNotNull(cpuLarge.mean()) },
+        completeCpuSamples = completeCpuSamples,
+        completeCpuSec = cpuMid.weightMs / 1000.0,
         avgGpuMw = gpu.mean(),
         avgNspMw = nsp.mean(),
         avgCpu0Mhz = cpu0Mhz.mean()?.roundToInt() ?: 0,
@@ -274,7 +283,8 @@ class QptSessionTracker(private val maxSamples: Int = 600) {
 
     private class WeightedMetric {
         private var weightedSum = 0.0
-        private var weightMs = 0L
+        var weightMs = 0L
+            private set
 
         fun add(value: Double?, weight: Long) {
             if (value == null) return
@@ -382,13 +392,14 @@ object QptPowerParser {
             val rail = if (domain == 0) voltages?.apc0 else voltages?.apc1
             val freq = if (domain == 0) cpu0FreqKhz else cpu1FreqKhz
             val status = statusById[id]
-            val online = status?.online ?: if (domain == 0) true else (rail?.isActive == true || freq > 0)
+            // Shared cluster activity cannot establish an individual core's online state.
+            val online = status?.online == true
             val powered = online && rail?.isActive == true
             out += PerCoreVoltage(
                 coreId = id,
                 domain = domain,
                 online = online,
-                loadPct = if (online) status?.loadPct else null,
+                loadPct = if (online) status.loadPct else null,
                 freqKhz = if (powered) freq else 0,
                 activeMv = if (online) rail?.activeMv else null,
                 setMv = rail?.setMv,
@@ -519,48 +530,9 @@ object QptPowerParser {
     }
 
     fun summarizeSession(samples: List<QptInstantPower>): QptSessionStats? {
-        if (samples.isEmpty()) return null
-        val totalMs = samples.sumOf { it.dtMs.coerceAtLeast(1L) }
-
-        fun weightedMean(selector: (QptInstantPower) -> Double?): Double? {
-            var weightedSum = 0.0
-            var weightMs = 0L
-            for (s in samples) {
-                val v = selector(s) ?: continue
-                val w = s.dtMs.coerceAtLeast(1L)
-                weightedSum += v * w
-                weightMs += w
-            }
-            return if (weightMs > 0L) weightedSum / weightMs.toDouble() else null
-        }
-
-        val mid = weightedMean { it.cpuMidMw }
-        val large = weightedMean { it.cpuLargeMw }
-        val cpuTotal = weightedMean { it.cpuTotalMw }
-        val gpu = weightedMean { it.gpuMw }
-        val nsp = weightedMean { it.nspMw }
-        val cpu0Mhz = weightedMean { it.cpu0FreqKhz.takeIf { f -> f > 0 }?.div(1000.0) }?.roundToInt() ?: 0
-        val cpu1Mhz = weightedMean { it.cpu1FreqKhz.takeIf { f -> f > 0 }?.div(1000.0) }?.roundToInt() ?: 0
-        val tempC = weightedMean { it.cpuTempC }
-        val avgApc0 = weightedMean { it.voltages?.apc0?.activeMv?.toDouble() }?.roundToInt()
-        val avgApc1 = weightedMean { it.voltages?.apc1?.activeMv?.toDouble() }?.roundToInt()
-        val avgGfx = weightedMean { it.voltages?.gfx?.activeMv?.toDouble() }?.roundToInt()
-
-        return QptSessionStats(
-            sampleCount = samples.size,
-            elapsedSec = totalMs.toDouble() / 1000.0,
-            avgCpuMidMw = mid,
-            avgCpuLargeMw = large,
-            avgCpuTotalMw = cpuTotal,
-            avgGpuMw = gpu,
-            avgNspMw = nsp,
-            avgCpu0Mhz = cpu0Mhz,
-            avgCpu1Mhz = cpu1Mhz,
-            avgCpuTempC = tempC,
-            avgApc0Mv = avgApc0,
-            avgApc1Mv = avgApc1,
-            avgGfxMv = avgGfx,
-        )
+        val tracker = QptSessionTracker(maxSamples = 0)
+        samples.forEach(tracker::add)
+        return tracker.snapshot()
     }
 
     fun buildSavedRecord(
@@ -568,13 +540,16 @@ object QptPowerParser {
         stats: QptSessionStats,
         recordedAtMs: Long,
     ): SavedSetPowerRecord? {
+        if (stats.completeCpuSamples < 3 || stats.completeCpuSec <= 0.0) return null
+        val mid = stats.avgCpuMidMw ?: return null
+        val large = stats.avgCpuLargeMw ?: return null
         val total = stats.avgCpuTotalMw ?: return null
         return SavedSetPowerRecord(
             setId = setId,
-            sampleCount = stats.sampleCount,
-            elapsedSec = stats.elapsedSec.roundToInt().coerceAtLeast(1),
-            avgCpuMidMw = (stats.avgCpuMidMw ?: 0.0).roundToInt(),
-            avgCpuLargeMw = (stats.avgCpuLargeMw ?: 0.0).roundToInt(),
+            sampleCount = stats.completeCpuSamples,
+            elapsedSec = stats.completeCpuSec.roundToInt().coerceAtLeast(1),
+            avgCpuMidMw = mid.roundToInt(),
+            avgCpuLargeMw = large.roundToInt(),
             avgCpuTotalMw = total.roundToInt(),
             avgGpuMw = (stats.avgGpuMw ?: 0.0).roundToInt(),
             avgNspMw = (stats.avgNspMw ?: 0.0).roundToInt(),

@@ -69,13 +69,16 @@ test('QPT sample parsing, energy delta, wrap guard, power_uw fallback, and CSV r
   const delta = C.computeQptDelta(s1, s2);
   assert.ok(delta);
   assert.ok(Math.abs(delta.cpuMidMw - 250) < 0.01);
+  assert.equal(delta.cpuTotalMw, null);
   assert.ok(Math.abs(delta.gpuMw - 42) < 0.01);
 
   const stats = C.summarizeQptSession([
-    { cpuMidMw: 400, cpuLargeMw: 600, cpuTotalMw: 1000, gpuMw: 200, nspMw: 0, dtMs: 1000 },
+    { cpuMidMw: 400, cpuLargeMw: 600, cpuTotalMw: 1000, gpuMw: 200, nspMw: 0, dtMs: 500 },
+    { cpuMidMw: 400, cpuLargeMw: 600, cpuTotalMw: 1000, gpuMw: 200, nspMw: 0, dtMs: 500 },
+
     { cpuMidMw: 700, cpuLargeMw: 900, cpuTotalMw: 1600, gpuMw: 400, nspMw: 0, dtMs: 2000 },
   ]);
-  assert.equal(stats.sampleCount, 2);
+  assert.equal(stats.sampleCount, 3);
   assert.ok(Math.abs(stats.avgCpuTotalMw - 1400) < 0.01);
 
   const rec = C.buildSavedPowerRecord(6, stats, 1700000000000);
@@ -552,6 +555,9 @@ test('createQptSessionTracker matches summarizeQptSession across eviction, nulls
     window.push(sample);
     const ref = C.summarizeQptSession(window);
     assert.equal(inc.sampleCount, ref.sampleCount);
+    const paired = window.filter((s) => s.cpuMidMw !== null && s.cpuLargeMw !== null);
+    assert.equal(inc.completeCpuSamples, paired.length);
+    assert.equal(inc.completeCpuSec, paired.reduce((sum, s) => sum + s.dtMs, 0) / 1000);
     assert.ok(Math.abs(inc.elapsedSec - ref.elapsedSec) < 1e-6);
     approx(inc.avgCpuMidMw, ref.avgCpuMidMw);
     approx(inc.avgCpuLargeMw, ref.avgCpuLargeMw);
@@ -570,10 +576,44 @@ test('createQptSessionTracker matches summarizeQptSession across eviction, nulls
   assert.equal(tracker.isFrozen(), false);
 });
 
+test('QPT saves only three or more aligned CPU rail pairs and ages them out', () => {
+  const a = { cpuMidMw: 1000, cpuLargeMw: 2000, gpuMw: 100, dtMs: 1000, cpu0FreqKhz: 1200000 };
+  const b = { ...a, cpuLargeMw: null, cpu0FreqKhz: 2400000 };
+  const c = { ...a, cpuMidMw: null, cpuLargeMw: 100 };
+  const t = C.createQptSessionTracker(5);
+  t.add(a);
+  t.add(b);
+  const partial = t.add(b);
+  assert.equal(partial.sampleCount, 3);
+  assert.equal(partial.completeCpuSamples, 1);
+  assert.equal(partial.avgCpuTotalMw, 3000);
+  assert.equal(C.buildSavedPowerRecord(1, partial, 0), null);
+  assert.equal(C.summarizeQptSession([b, c]).avgCpuMidMw, null);
+  assert.equal(C.buildSavedPowerRecord(1, t.add(a), 0), null);
+  const stats = t.add({ ...a, dtMs: 2000, cpuMidMw: 400, cpuLargeMw: 0 });
+  const saved = C.buildSavedPowerRecord(1, stats, 0);
+  assert.equal(saved.sampleCount, 3);
+  assert.equal(saved.elapsedSec, 4);
+  assert.equal(saved.avgCpuMidMw, 700);
+  assert.equal(saved.avgCpuLargeMw, 1000);
+  assert.equal(saved.avgCpuTotalMw, 1700);
+  assert.equal(saved.avgCpu0Mhz, 1200);
+  assert.equal(C.buildSavedPowerRecord(1, t.add(c), 0), null);
+  t.clear();
+  assert.equal(t.add(c).completeCpuSamples, 0);
+  const noEnergy = C.computeQptDelta(
+    C.parseQptSample('QPT_RAIL=cpu-m:1000', 1000000000),
+    C.parseQptSample('VOLT_APC0_MV=500:500', 2000000000),
+  );
+  assert.equal(noEnergy.socTotalMw, null);
+  for (let i = 0; i < 3; i++) t.add(noEnergy);
+  assert.equal(t.isFrozen(), false);
+});
+
 test('QPT parses TEMP_CPU_MC, serializes 12-col CSV, and stays compatible with 9-col CSV', () => {
-  const s1 = C.parseQptStreamFrame('QPT_SAMPLE_NS=1000000000\tQPT_RAIL=cpu-m:100000\tTEMP_CPU_MC=41500');
+  const s1 = C.parseQptStreamFrame('QPT_SAMPLE_NS=1000000000\tQPT_RAIL=cpu-m:100000\tQPT_RAIL=cpu-l:200000\tTEMP_CPU_MC=41500');
   const s2 = C.parseQptStreamFrame(
-    'QPT_SAMPLE_NS=2000000000\tQPT_RAIL=cpu-m:500000\tFREQ_CPU0_KHZ=1800000\tFREQ_CPU1_KHZ=2400000\tTEMP_CPU_MC=43250',
+    'QPT_SAMPLE_NS=2000000000\tQPT_RAIL=cpu-m:500000\tQPT_RAIL=cpu-l:800000\tFREQ_CPU0_KHZ=1800000\tFREQ_CPU1_KHZ=2400000\tTEMP_CPU_MC=43250',
   );
   assert.equal(s1.cpuTempC, 41.5);
   assert.equal(s2.cpuTempC, 43.25);
@@ -581,7 +621,8 @@ test('QPT parses TEMP_CPU_MC, serializes 12-col CSV, and stays compatible with 9
   const delta = C.computeQptDelta(s1, s2);
   assert.equal(delta.cpuTempC, 43.25);
   const stats = C.summarizeQptSession([
-    delta,
+    { ...delta, dtMs: 500 },
+    { ...delta, dtMs: 500 },
     { cpuMidMw: 500, cpuLargeMw: 700, cpuTotalMw: 1200, gpuMw: 100, nspMw: 0, cpu0FreqKhz: 2000000, cpu1FreqKhz: 2800000, cpuTempC: 45.25, dtMs: 1000 },
   ]);
   assert.equal(stats.avgCpu0Mhz, 1900);

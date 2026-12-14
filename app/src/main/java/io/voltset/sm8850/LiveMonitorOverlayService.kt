@@ -341,7 +341,7 @@ class LiveMonitorOverlayService : Service() {
                 "GPU 休眠"
             }
         }
-        val cpuMw = telemetry.instant?.cpuTotalMw?.let { " · ${it.roundToInt()}mW" }.orEmpty()
+        val cpuMw = telemetry.instant?.cpuTotalMw?.let { " · CPU ${it.roundToInt()}mW" } ?: " · CPU --"
         val temp = telemetry.activeTempC?.let { String.format(Locale.US, " · %.0f°C", it) }.orEmpty()
         row2.text = "$gpuText$cpuMw$temp"
     }
@@ -357,7 +357,7 @@ class LiveMonitorOverlayService : Service() {
         scmiRows: List<io.voltset.sm8850.core.VoltageDiffRow>,
     ): String {
         val freqStr = if (freqKhz > 0) String.format(Locale.US, "%.2fG", freqKhz / 1_000_000.0) else "频率未读到"
-        if (rail == null) return "$label  电压未读到"
+        if (rail == null) return "$label  $freqStr · 电压未读到"
         if (!rail.isActive) return "$label  ${cpuRailVoltageLabel(rail)} (设定 ${rail.setMv} mV)"
         val scmiMv = QptPowerParser.matchScmiVoltageMv(scmiRows, domain, freqKhz)
         val deltaStr = scmiMv?.let {

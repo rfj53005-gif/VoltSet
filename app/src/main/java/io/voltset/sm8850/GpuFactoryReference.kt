@@ -1,6 +1,7 @@
 package io.voltset.sm8850
 
 import io.voltset.sm8850.core.GpuAcdCalibration
+import io.voltset.sm8850.core.GpuBin
 import io.voltset.sm8850.core.GpuVoltageCorners
 
 internal data class GpuVoltageReference(
@@ -8,7 +9,12 @@ internal data class GpuVoltageReference(
     val build: String,
     val voltages: Map<Long?, Map<Long, Long>>,
     val corners: GpuVoltageCorners,
+    // Only the built-in reference can have a shared fallback. Local references require exact identity.
+    val localTables: Map<String, Map<Long, Long>>? = null,
 ) {
+    fun levelsForTable(bin: GpuBin): Map<Long, Long> =
+        if (localTables == null) levelsFor(bin.speedBin) else localTables[bin.baselineKey].orEmpty()
+
     fun levelsFor(speedBin: Long?): Map<Long, Long> =
         voltages[speedBin]?.takeIf { it.isNotEmpty() } ?: voltages[null].orEmpty()
 }

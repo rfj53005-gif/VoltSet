@@ -37,13 +37,33 @@ internal data class LiveTelemetryState(
     val history: List<QptInstantPower> = emptyList(),
     val error: String? = null,
 ) {
-    val activeVoltages get() = instant?.voltages ?: liveRaw?.voltages
-    val activeCpu0FreqKhz get() = instant?.cpu0FreqKhz ?: liveRaw?.cpu0FreqKhz ?: 0
-    val activeCpu1FreqKhz get() = instant?.cpu1FreqKhz ?: liveRaw?.cpu1FreqKhz ?: 0
-    val activeGpuFreqHz get() = instant?.gpuFreqHz ?: liveRaw?.gpuFreqHz ?: 0L
-    val activeTempC get() = instant?.cpuTempC ?: liveRaw?.cpuTempC
-    val activeCoreStatuses: List<CpuCoreStatus>
-        get() = instant?.coreStatuses?.takeIf { it.isNotEmpty() } ?: liveRaw?.coreStatuses.orEmpty()
+    // Frequency, PMIC and load come from the latest frame, never from an older power interval.
+    private val activeRaw get() = liveRaw.takeIf { running }
+    val activeVoltages get() = activeRaw?.voltages
+    val activeCpu0FreqKhz get() = activeRaw?.cpu0FreqKhz ?: 0
+    val activeCpu1FreqKhz get() = activeRaw?.cpu1FreqKhz ?: 0
+    val activeGpuFreqHz get() = activeRaw?.gpuFreqHz ?: 0L
+    val activeTempC get() = activeRaw?.cpuTempC
+    val activeCoreStatuses: List<CpuCoreStatus> get() = activeRaw?.coreStatuses.orEmpty()
+
+    fun sampled(
+        sample: QptRawSample,
+        delta: QptInstantPower?,
+        stats: QptSessionStats?,
+        recent: List<QptInstantPower>,
+        frozen: Boolean,
+    ): LiveTelemetryState = copy(
+        liveRaw = sample,
+        instant = delta,
+        session = stats,
+        history = recent,
+        error = if (frozen) "QPT 硬件计数器未增长" else null,
+    )
+
+    fun stopped(reason: String? = null): LiveTelemetryState = copy(
+        running = false, inAppActive = false, overlayActive = false,
+        liveRaw = null, instant = null, error = reason,
+    )
 }
 
 /**
@@ -81,22 +101,17 @@ internal object LiveTelemetryHub {
             activeClients.add(client)
             startNew = wasEmpty || streamJob?.isActive != true
             previousJob = if (startNew) streamJob else null
-            if (wasEmpty) {
+            if (startNew) {
                 lastRawSample = null
                 tracker.clear()
             }
         }
         _state.update {
             if (startNew) {
-                it.copy(
+                LiveTelemetryState(
                     running = true,
                     inAppActive = TelemetryClient.IN_APP in activeClients,
                     overlayActive = TelemetryClient.OVERLAY in activeClients,
-                    liveRaw = if (it.running) it.liveRaw else null,
-                    instant = if (it.running) it.instant else null,
-                    session = if (it.running) it.session else null,
-                    history = if (it.running) it.history else emptyList(),
-                    error = null,
                 )
             } else {
                 it.copy(
@@ -122,11 +137,8 @@ internal object LiveTelemetryHub {
         }
         jobToCancel?.cancel()
         _state.update {
-            it.copy(
-                running = jobToCancel == null && it.running,
-                inAppActive = inApp,
-                overlayActive = overlay,
-            )
+            if (inApp || overlay) it.copy(inAppActive = inApp, overlayActive = overlay)
+            else if (it.running) it.stopped() else it
         }
     }
 
@@ -190,14 +202,7 @@ internal object LiveTelemetryHub {
                         }
                     }
                     _state.update { current ->
-                        current.copy(
-                            running = true,
-                            liveRaw = sample,
-                            instant = delta ?: current.instant,
-                            session = session ?: current.session,
-                            history = if (delta != null) history else current.history,
-                            error = if (frozen) "QPT 硬件计数器未增长（实时核心电压仍正常更新）" else null,
-                        )
+                        if (current.running) current.sampled(sample, delta, session, history, frozen) else current
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -212,12 +217,7 @@ internal object LiveTelemetryHub {
                 }
                 if (shouldClearClients) {
                     _state.update {
-                        it.copy(
-                            running = false,
-                            inAppActive = false,
-                            overlayActive = false,
-                            error = err.message ?: "读取硬件电压/功耗失败",
-                        )
+                        it.stopped(err.message ?: "读取硬件电压/功耗失败")
                     }
                 }
             }

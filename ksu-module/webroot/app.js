@@ -29,7 +29,6 @@
     savedPowerRecords: {},
     qptLastSample: null,
     qptIntervals: [],
-    qptZeroStreak: 0,
   };
 
   let execSeq = 0;
@@ -306,7 +305,7 @@
       if (!task.stopped) state.qptError = error.message || '读取硬件功耗失败';
     } finally {
       qptTask = null;
-      state.qptMonitoring = false;
+      clearLiveQpt();
       updateQptDisplay();
     }
   }
@@ -428,22 +427,30 @@
   function acceptQptSample(sample) {
     const previous = state.qptLastSample;
     state.qptLastSample = sample;
-    if (!previous) return;
-    const delta = C.computeQptDelta(previous, sample);
-    if (!delta) return;
+    const delta = previous ? C.computeQptDelta(previous, sample) : null;
+    state.qptInstant = delta;
+    if (!delta) {
+      state.qptError = null;
+      updateQptDisplay();
+      return;
+    }
     if (state.qptIntervals.length >= 60) state.qptIntervals.shift();
     state.qptIntervals.push(delta);
-    state.qptInstant = delta;
     state.qptSession = qptTracker.add(delta);
-    state.qptZeroStreak = (delta.socTotalMw || 0) <= 0.001 ? state.qptZeroStreak + 1 : 0;
     state.qptError = qptTracker.isFrozen() ? 'QPT 硬件计数器未增长（当前固件可能未启用实时功耗遥测）' : null;
     updateQptDisplay();
+  }
+
+  function clearLiveQpt() {
+    state.qptMonitoring = false;
+    state.qptInstant = null;
+    state.qptLastSample = null;
   }
 
   function stopQptMonitor() {
     if (!qptTask || qptTask.stopped) return;
     qptTask.stopped = true;
-    state.qptMonitoring = false;
+    clearLiveQpt();
     qptTask.stop?.();
     updateQptDisplay();
   }
@@ -460,7 +467,6 @@
     state.qptInstant = null;
     state.qptSession = null;
     state.qptError = null;
-    state.qptZeroStreak = 0;
     updateQptDisplay();
   }
 
@@ -1120,7 +1126,8 @@
     const card = get('qptMonitor');
     if (!card) return;
 
-    const instant = state.qptInstant;
+    const instant = state.qptMonitoring ? state.qptInstant : null;
+    const raw = state.qptMonitoring ? state.qptLastSample : null;
     const session = state.qptSession;
     const bootSetId = powerRecordSetIndex();
     const available = state.snapshot?.systemProbe?.qptRails?.length > 0;
@@ -1142,10 +1149,11 @@
       : '未在本机检测到可用的 QPT powercap 功耗轨';
     if (session) {
       const tempSuffix =
-        instant && instant.cpuTempC !== null && instant.cpuTempC !== undefined
-          ? ` · ${instant.cpuTempC.toFixed(1)}°C`
+        raw?.cpuTempC != null
+          ? ` · ${raw.cpuTempC.toFixed(1)}°C`
           : '';
       subtitle = `已采样 ${session.sampleCount} 次 · ${Math.round(session.elapsedSec)}s${bootSetId ? ` · Set ${bootSetId}` : ''}${tempSuffix}`;
+      if (!monitoring) subtitle = '监测已停止 · ' + subtitle;
     } else if (monitoring) {
       subtitle = '正在开启遥测并等待首次双点采样…';
     }
@@ -1154,40 +1162,41 @@
     writeText('qptError', state.qptError || '');
 
     const freq = (value, scale) => value > 0 ? `${Math.trunc(value / scale)} MHz` : '--';
-    get('qptReadings').hidden = !instant && !monitoring;
+    get('qptReadings').hidden = !monitoring;
     writeText('qptMidPower', formatMw(instant?.cpuMidMw));
     writeText('qptLargePower', formatMw(instant?.cpuLargeMw));
     writeText('qptGpuPower', formatMw(instant?.gpuMw));
     writeText('qptCpuPower', formatMw(instant?.cpuTotalMw));
-    writeText('qptMidFreq', freq(instant?.cpu0FreqKhz, 1000));
-    writeText('qptLargeFreq', freq(instant?.cpu1FreqKhz, 1000));
-    writeText('qptGpuFreq', freq(instant?.gpuFreqHz, 1000000));
+    writeText('qptMidFreq', freq(raw?.cpu0FreqKhz, 1000));
+    writeText('qptLargeFreq', freq(raw?.cpu1FreqKhz, 1000));
+    writeText('qptGpuFreq', freq(raw?.gpuFreqHz, 1000000));
     const tempNote =
-      instant && instant.cpuTempC !== null && instant.cpuTempC !== undefined
-        ? `SoC ${instant.cpuTempC.toFixed(1)}°C`
+      raw?.cpuTempC != null
+        ? `SoC ${raw.cpuTempC.toFixed(1)}°C`
         : 'SoC 硬件能量差值';
     writeText('qptCpuNote', instant?.nspMw >= 1 ? `NSP ${Math.round(instant.nspMw)} mW` : tempNote);
 
     const history = state.qptIntervals.slice(-60);
     const sparkWrap = get('qptSparklineWrap');
-    if (sparkWrap) sparkWrap.hidden = history.length < 2;
-    if (history.length >= 2) {
-      const cpuVals = history.map((s) => s.cpuTotalMw || 0);
-      const gpuVals = history.map((s) => s.gpuMw || 0);
-      const peakMw = Math.max(100, ...cpuVals, ...gpuVals);
+    const cpuVals = history.map((s) => s.cpuTotalMw);
+    const gpuVals = history.map((s) => s.gpuMw);
+    const measured = [...cpuVals, ...gpuVals].filter(Number.isFinite);
+    if (sparkWrap) sparkWrap.hidden = history.length < 2 || !measured.length;
+    if (history.length >= 2 && measured.length) {
+      const peakMw = Math.max(...measured);
+      const scaleMw = Math.max(100, peakMw);
       writeText('qptSparklinePeak', `峰值 ${Math.round(peakMw)} mW`);
-      const buildPoints = (vals) =>
+      const buildPath = (vals) =>
         vals
           .map((v, i) => {
+            if (!Number.isFinite(v)) return '';
             const x = ((i * 300) / Math.max(1, vals.length - 1)).toFixed(1);
-            const y = (60 - Math.max(0, Math.min(1, v / peakMw)) * 56).toFixed(1);
-            return `${x},${y}`;
+            const y = (60 - Math.max(0, Math.min(1, v / scaleMw)) * 56).toFixed(1);
+            return `${Number.isFinite(vals[i - 1]) ? 'L' : 'M'}${x},${y}`;
           })
           .join(' ');
-      const cpuLine = get('qptCpuPath');
-      if (cpuLine && typeof cpuLine.setAttribute === 'function') cpuLine.setAttribute('points', buildPoints(cpuVals));
-      const gpuLine = get('qptGpuPath');
-      if (gpuLine && typeof gpuLine.setAttribute === 'function') gpuLine.setAttribute('points', buildPoints(gpuVals));
+      get('qptCpuPath')?.setAttribute?.('d', buildPath(cpuVals));
+      get('qptGpuPath')?.setAttribute?.('d', buildPath(gpuVals));
     }
 
     get('qptStats').hidden = !session;
@@ -1288,8 +1297,8 @@
               <span class="label-xs tnum" id="qptSparklinePeak"></span>
             </div>
             <svg class="sparkline-svg" viewBox="0 0 300 64" preserveAspectRatio="none" aria-hidden="true">
-              <polyline id="qptGpuPath" fill="none" stroke="var(--good-accent)" stroke-width="1.6" stroke-opacity="0.7" points=""></polyline>
-              <polyline id="qptCpuPath" fill="none" stroke="var(--primary)" stroke-width="2" points=""></polyline>
+              <path id="qptGpuPath" fill="none" stroke="var(--good-accent)" stroke-width="1.6" stroke-opacity="0.7" d=""></path>
+              <path id="qptCpuPath" fill="none" stroke="var(--primary)" stroke-width="2" d=""></path>
             </svg>
           </div>
         </div>

@@ -114,7 +114,7 @@ internal fun GpuEditorScreen(
     } else {
         snapshot.voltageReference ?: state.localBaseline
     }
-    val stockLevels = reference?.levelsFor(bin.speedBin)?.takeIf { it.isNotEmpty() }
+    val stockLevels = reference?.levelsForTable(bin)?.takeIf { it.isNotEmpty() }
     val voltageCorners = snapshot.voltageCorners
     val sourceRows = image.rows(GpuDraft(), bin.index)
     val rows = image.rows(state.draft, bin.index)
@@ -204,8 +204,8 @@ internal fun GpuEditorScreen(
                         }
                     }
                     item {
-                        val sharedFrequencies = reference?.voltages?.get(bin.speedBin).isNullOrEmpty() &&
-                            stockLevels != null
+                        val sharedFrequencies = reference?.localTables == null &&
+                            reference?.voltages?.get(bin.speedBin).isNullOrEmpty() && stockLevels != null
                         VoltageScoreCard(
                             reference = reference,
                             source = sourceScore,
@@ -477,6 +477,7 @@ private fun VoltageScoreCard(
                 Text(
                     when {
                         reference == null -> "当前芯片平台暂无评分基准（可点击右上角保存本机镜像为基准）"
+                        !hasReferenceLevels && useLocalBaseline -> "本机基准无法唯一匹配当前表，已停用对比。请确认镜像为原厂版本后再更新基准。"
                         !hasReferenceLevels -> "当前芯片分档暂无可用基准，已保留本表频点，不显示评分"
                         else -> "未读到 GFX 电压档位表"
                     },

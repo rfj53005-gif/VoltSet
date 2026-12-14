@@ -1,11 +1,37 @@
 package io.voltset.sm8850
 
 import android.content.Context
+import io.voltset.sm8850.core.GpuBin
 import io.voltset.sm8850.core.GpuDraft
+import io.voltset.sm8850.core.GpuVendorBoot
 import io.voltset.sm8850.core.GpuVoltageCorners
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
+
+// The DTB parser enforces unique table indices, but speed-bin is optional and may repeat.
+internal val GpuBin.baselineKey: String get() = "$index:${speedBin ?: "none"}"
+
+internal fun GpuVendorBoot.baselineTables(): Map<String, Map<Long, Long>> =
+    bins.associate { bin ->
+        bin.baselineKey to rows(GpuDraft(), bin.index)
+            .map { it.value }
+            .filter { it.frequencyHz > 0L }
+            .associate { it.frequencyHz to it.voltageLevel }
+    }.filterValues { it.isNotEmpty() }
+
+internal fun matchLegacyGpuTables(
+    bins: List<GpuBin>,
+    legacy: Map<String, Map<Long, Long>>,
+): Map<String, Map<Long, Long>> = buildMap {
+    for (bin in bins) {
+        // Old files keyed only by speed-bin silently overwrote duplicates. "default" could
+        // also be a copy of the active bin, so only trust it for a sole unnamed table.
+        if (bins.count { it.speedBin == bin.speedBin } != 1) continue
+        if (bin.speedBin == null && (bins.size != 1 || legacy.size != 1)) continue
+        legacy[bin.speedBin?.toString() ?: "default"]?.let { put(bin.baselineKey, it) }
+    }
+}
 
 /**
  * Stores per-device/DTB stock GPU voltage tables and `gfx.lvl` corners locally so users can
@@ -14,7 +40,9 @@ import org.json.JSONObject
 internal class GpuBaselineStore(private val file: File) {
     constructor(context: Context) : this(File(context.filesDir, FILE_NAME))
 
-    fun load(device: String, dtbIndex: Int): GpuVoltageReference? = runCatching {
+    fun load(snapshot: GpuSnapshot): GpuVoltageReference? = runCatching {
+        val device = snapshot.source.device
+        val dtbIndex = snapshot.source.dtbIndex
         if (!file.isFile) return null
         val root = JSONObject(file.readText())
         val entry = root.optJSONObject(key(device, dtbIndex)) ?: return null
@@ -23,10 +51,10 @@ internal class GpuBaselineStore(private val file: File) {
         val cornersArray = entry.optJSONArray("corners") ?: return null
         val cornerLevels = (0 until cornersArray.length()).map { cornersArray.getInt(it) }
         val corners = GpuVoltageCorners.fromLevels(cornerLevels) ?: return null
-        val binsObj = entry.optJSONObject("voltages") ?: return null
-        val voltages = linkedMapOf<Long?, Map<Long, Long>>()
+        val legacy = !entry.has("tables")
+        val binsObj = entry.optJSONObject(if (legacy) "voltages" else "tables") ?: return null
+        val tables = linkedMapOf<String, Map<Long, Long>>()
         for (binKey in binsObj.keys()) {
-            val speedBin = if (binKey == "default") null else binKey.toLongOrNull() ?: continue
             val freqObj = binsObj.getJSONObject(binKey)
             val freqMap = linkedMapOf<Long, Long>()
             for (hzKey in freqObj.keys()) {
@@ -34,37 +62,25 @@ internal class GpuBaselineStore(private val file: File) {
                 freqMap[hz] = freqObj.getLong(hzKey)
             }
             if (freqMap.isNotEmpty()) {
-                voltages[speedBin] = freqMap
+                tables[binKey] = freqMap
             }
         }
-        if (voltages.isEmpty()) return null
-        GpuVoltageReference(model = model, build = build, voltages = voltages, corners = corners)
+        if (tables.isEmpty()) return null
+        GpuVoltageReference(
+            model = model, build = build, voltages = emptyMap(), corners = corners,
+            localTables = if (legacy) matchLegacyGpuTables(snapshot.image.bins, tables) else tables,
+        )
     }.getOrNull()
 
     fun save(snapshot: GpuSnapshot): GpuVoltageReference {
         val corners = checkNotNull(snapshot.voltageCorners) { "未读取到本机 GFX 电压档位表，无法保存原厂基线" }
-        val voltages = linkedMapOf<Long?, Map<Long, Long>>()
-        for (bin in snapshot.image.bins) {
-            val activeMap = snapshot.image.rows(GpuDraft(), bin.index)
-                .map { it.value }
-                .filter { it.frequencyHz > 0L }
-                .associate { it.frequencyHz to it.voltageLevel }
-            if (activeMap.isNotEmpty()) {
-                voltages[bin.speedBin] = activeMap
-            }
-        }
-        check(voltages.isNotEmpty()) { "GPU 频压表为空，无法保存基线" }
-        val defaultBin = snapshot.activeBin?.let { idx ->
-            snapshot.image.bins.firstOrNull { it.index == idx }?.speedBin
-        }
-        // If runtime matching is ambiguous, do not invent a shared baseline from another bin.
-        if (null !in voltages && defaultBin != null) {
-            voltages[defaultBin]?.let { voltages[null] = it }
-        }
+        val tables = snapshot.image.baselineTables()
+        check(tables.isNotEmpty()) { "GPU 频压表为空，无法保存基线" }
         val reference = GpuVoltageReference(
             model = "${snapshot.source.device} (本机原厂)",
             build = snapshot.source.build,
-            voltages = voltages,
+            voltages = emptyMap(),
+            localTables = tables,
             corners = corners,
         )
 
@@ -77,14 +93,14 @@ internal class GpuBaselineStore(private val file: File) {
             .put("build", reference.build)
             .put("corners", JSONArray(corners.availableLevels))
         val binsObj = JSONObject()
-        for ((speedBin, freqMap) in voltages) {
+        for ((tableKey, freqMap) in tables) {
             val freqObj = JSONObject()
             for ((hz, level) in freqMap) {
                 freqObj.put(hz.toString(), level)
             }
-            binsObj.put(speedBin?.toString() ?: "default", freqObj)
+            binsObj.put(tableKey, freqObj)
         }
-        entry.put("voltages", binsObj)
+        entry.put("tables", binsObj)
         root.put(key(snapshot.source.device, snapshot.source.dtbIndex), entry)
 
         val tmp = File(file.parentFile, "${file.name}.tmp")
