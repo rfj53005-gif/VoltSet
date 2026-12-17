@@ -11,6 +11,8 @@ VERSION_CODE=$(awk -F= '$1 == "versionCode" { print $2; exit }' "$VER_PROPS" | t
 VERSION="v${VERSION_NAME}"
 OUT_ZIP="$OUT_DIR/VoltSet-KSU-${VERSION}.zip"
 
+node "$ROOT_DIR/scripts/bundle-webui.mjs" --check
+
 rm -rf "$STAGE"
 mkdir -p "$STAGE/webroot" "$STAGE/backend/bin" "$STAGE/backend/modules/sm8750" \
     "$STAGE/backend/modules/sm8850/android16-5-4k" "$STAGE/backend/modules/sm8850/android16-6-4k"
@@ -20,14 +22,19 @@ awk -v ver="$VERSION" -v code="$VERSION_CODE" '
     /^versionCode=/ { print "versionCode=" code; next }
     { print }
 ' "$KSU_SRC/module.prop" > "$STAGE/module.prop"
-sed "s/v[0-9][0-9.]*/${VERSION}/g" "$KSU_SRC/customize.sh" > "$STAGE/customize.sh"
+sed "s/__VOLTSET_VERSION__/${VERSION}/g" "$KSU_SRC/customize.sh" > "$STAGE/customize.sh"
 cp "$KSU_SRC/action.sh" "$STAGE/"
 cp "$KSU_SRC/boot-completed.sh" "$STAGE/"
 cp "$KSU_SRC/service.sh" "$STAGE/"
 cp "$KSU_SRC/uninstall.sh" "$STAGE/"
 cp "$KSU_SRC/webroot/index.html" "$STAGE/webroot/"
-sed "s/const APP_VERSION = '[^']*';/const APP_VERSION = '${VERSION} (KSU WebUI)';/" "$KSU_SRC/webroot/app.js" > "$STAGE/webroot/app.js"
+sed "s/__VOLTSET_VERSION__/${VERSION}/g" "$KSU_SRC/webroot/app.js" > "$STAGE/webroot/app.js"
 cp "$KSU_SRC/webroot/core.js" "$STAGE/webroot/"
+
+if grep -q '__VOLTSET_VERSION__' "$STAGE/customize.sh" "$STAGE/webroot/app.js"; then
+    echo "ERROR: Unreplaced __VOLTSET_VERSION__ placeholder in staged files" >&2
+    exit 1
+fi
 
 cp "$ROOT_DIR/app/src/main/assets/backend/voltset.sh" "$STAGE/backend/voltset.sh"
 cp "$ROOT_DIR/native/vsetns/prebuilt/arm64-v8a/vsetns" "$STAGE/backend/bin/vsetns"

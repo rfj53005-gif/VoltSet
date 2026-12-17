@@ -1283,28 +1283,8 @@ sync_manual_auto_restore() {
     printf 'AUTO_RESTORE_SYNC=failed\n'
 }
 
-restore_on_boot() {
-    local dry_run=0 recheck=0 already_ran=0 prev_action= enabled=0 target_set= saved_hash= allow_cdt=0 reason pf key7 current err obs_label cdt_note=
-    case "${1:-}" in
-        --dry-run) dry_run=1 ;;
-        --recheck) recheck=1 ;;
-    esac
-    [ -r "$auto_conf" ] || return 0
-    read_auto_restore_fields
-    [ "$enabled" = 1 ] || return 0
-    case "$target_set" in [2-7]) ;; *) return 0 ;; esac
-    if [ "$dry_run" = 0 ] && [ -r "$auto_status" ] && grep -qx "boot_id=$boot" "$auto_status"; then
-        already_ran=1
-        if [ "$recheck" = 0 ]; then
-            return 0
-        fi
-        prev_action=$(awk -F= '$1 == "action" { print $2; exit }' "$auto_status" 2>/dev/null || true)
-        case "$prev_action" in
-            skipped_already_target|written|rechecked_written|skipped_unavailable|error) ;;
-            *) return 0 ;;
-        esac
-    fi
-
+check_boot_reason_breaker() {
+    local dry_run="$1" target_set="$2" reason
     reason=$(
         { getprop ro.boot.bootreason; getprop sys.boot.reason; } 2>/dev/null |
             awk 'NF && !seen[tolower($0)]++ { printf "%s%s", (c++ ? " " : ""), tolower($0) }'
@@ -1316,9 +1296,14 @@ restore_on_boot() {
             else
                 write_auto_restore_status skipped_bootreason "" "检测到异常重启（$reason），自动写入暂停，需在 WebUI/应用重新开启"
             fi
-            return
+            return 1
             ;;
     esac
+    return 0
+}
+
+check_pstore_crash_breaker() {
+    local dry_run="$1" target_set="$2" pf
     for pf in /sys/fs/pstore/console-ramoops-0 /sys/fs/pstore/console-ramoops /sys/fs/pstore/dmesg-ramoops-0; do
         [ -r "$pf" ] && [ -s "$pf" ] || continue
         if grep -iEq 'Kernel panic|Watchdog|BUG:|Oops|Internal error|Subsystem restart' "$pf" 2>/dev/null; then
@@ -1327,24 +1312,29 @@ restore_on_boot() {
             else
                 write_auto_restore_status skipped_pstore "" "检测到内核崩溃残留日志（$(basename "$pf")），自动写入已暂停，需在 WebUI/应用确认稳定后重新开启"
             fi
-            return
+            return 1
         fi
     done
+    return 0
+}
+
+verify_boot_restore_gates() {
+    local saved_hash="$1" allow_cdt="$2" key7 current
     if ! valid_fingerprint "$saved_hash"; then
         write_auto_restore_status skipped_firmware "" "缺少 pdp_cdb 指纹，请在 WebUI/应用关闭后重新开启自动写入"
-        return
+        return 1
     fi
     key7=$(cdt_key7)
     case "$key7" in
         off) ;;
         unavailable|unknown)
             write_auto_restore_status skipped_cdt "" "无法确认 CDT Key 7 已关闭，已跳过自动写入"
-            return
+            return 1
             ;;
         *)
             if [ "$allow_cdt" != 1 ]; then
                 write_auto_restore_status skipped_cdt "" "CDT Key 7=$key7 已开启，已跳过自动写入"
-                return
+                return 1
             fi
             cdt_note="（已按用户高风险确认忽略 CDT Key 7）"
             ;;
@@ -1352,12 +1342,17 @@ restore_on_boot() {
     current=$(read_pdp_cdb_fingerprint) || current=
     if [ "$current" != "$saved_hash" ]; then
         write_auto_restore_status skipped_firmware "" "pdp_cdb 已变化或无法读取，请刷新设备状态并重新确认自动写入"
-        return
+        return 1
     fi
+    return 0
+}
+
+apply_boot_restore_target() {
+    local dry_run="$1" recheck="$2" already_ran="$3" target_set="$4" cdt_note="$5" obs_label err
     probe_adjustment quick
     if [ "$adj_available:$adj_set_node" != 1:1 ]; then
         write_auto_restore_status skipped_unavailable "" "调压写入接口不可用，已跳过自动写入"
-        return
+        return 0
     fi
     if [ "$cpuss_idx" = 0 ]; then
         obs_label="索引 0"
@@ -1380,6 +1375,168 @@ restore_on_boot() {
         err=$(printf '%s' "$err" | tr '\n' ' ')
         write_auto_restore_status error "$cpuss_idx" "开机自动写入 Set $target_set 失败：$err"
     fi
+}
+
+restore_on_boot() {
+    local dry_run=0 recheck=0 already_ran=0 prev_action= enabled=0 target_set= saved_hash= allow_cdt=0 cdt_note=
+    case "${1:-}" in
+        --dry-run) dry_run=1 ;;
+        --recheck) recheck=1 ;;
+    esac
+    [ -r "$auto_conf" ] || return 0
+    read_auto_restore_fields
+    [ "$enabled" = 1 ] || return 0
+    case "$target_set" in [2-7]) ;; *) return 0 ;; esac
+    if [ "$dry_run" = 0 ] && [ -r "$auto_status" ] && grep -qx "boot_id=$boot" "$auto_status"; then
+        already_ran=1
+        if [ "$recheck" = 0 ]; then
+            return 0
+        fi
+        prev_action=$(awk -F= '$1 == "action" { print $2; exit }' "$auto_status" 2>/dev/null || true)
+        case "$prev_action" in
+            skipped_already_target|written|rechecked_written|skipped_unavailable|error) ;;
+            *) return 0 ;;
+        esac
+    fi
+
+    check_boot_reason_breaker "$dry_run" "$target_set" || return 0
+    check_pstore_crash_breaker "$dry_run" "$target_set" || return 0
+    verify_boot_restore_gates "$saved_hash" "$allow_cdt" || return 0
+    apply_boot_restore_target "$dry_run" "$recheck" "$already_ran" "$target_set" "$cdt_note"
+}
+
+emit_status_device_header() {
+    soc_model=$(getprop ro.soc.model 2>/dev/null || printf 'unknown')
+    device_model=$(getprop ro.product.model 2>/dev/null || printf 'unknown')
+    device_name=$(getprop ro.product.device 2>/dev/null || printf 'unknown')
+    slot=$(getprop ro.boot.slot_suffix 2>/dev/null || printf '')
+    kernel=$(uname -r)
+    page_size=$(kernel_page_size 2>/dev/null || printf 'unknown')
+    scmi_asset=$(scmi_module_asset 2>/dev/null || printf 'none')
+
+    printf 'BOOT_ID=%s\n' "$boot"
+    printf 'SOC_MODEL=%s\n' "$soc_model"
+    printf 'DEVICE_MODEL=%s\n' "$device_model"
+    printf 'DEVICE_NAME=%s\n' "$device_name"
+    printf 'SLOT=%s\n' "$slot"
+    printf 'KERNEL=%s\n' "$kernel"
+    printf 'PAGE_SIZE=%s\n' "$page_size"
+    printf 'SCMI_MODULE_ASSET=%s\n' "$scmi_asset"
+    if [ -r "$session/previous-target-idx" ]; then
+        printf 'PREVIOUS_TARGET_IDX=%s\n' "$(cat "$session/previous-target-idx")"
+    fi
+    if [ -n "$last_set_idx" ] && [ "$last_set_boot" = "$boot" ]; then
+        printf 'STAGED_THIS_BOOT_IDX=%s\n' "$last_set_idx"
+    fi
+}
+
+emit_status_adjustment_and_regmap() {
+    discover_vadj_platform
+    discover_sdam2_nvmem
+    vadj_mod_loaded=0
+    if grep -qE '(^|[[:space:]])qcom_voltage_adj([[:space:]]|$)' /proc/modules 2>/dev/null ||
+        [ -d /sys/module/qcom_voltage_adj ] ||
+        [ -d /sys/bus/platform/drivers/qcom_voltage_adj ]; then
+        vadj_mod_loaded=1
+    fi
+    vadj_mod_files=$(
+        for d in /vendor_dlkm/lib/modules /vendor/lib/modules /system_dlkm/lib/modules /lib/modules; do
+            [ -d "$d" ] && find "$d" -maxdepth 3 -iname '*voltage*adj*.ko*' 2>/dev/null || true
+        done | sort -u | head -n 8 | awk 'NF { printf "%s%s", (c++ ? "," : ""), $0 }'
+    )
+
+    probe_adjustment
+    if [ "$adj_available" = 0 ] && [ -z "$adj_error" ]; then
+        if [ "$vadj_mod_loaded" = 1 ]; then
+            adj_error="内核已加载 qcom_voltage_adj 驱动，但无法挂载或访问 debugfs 节点（请检查内核 CONFIG_DEBUG_FS 或 SELinux 限制）"
+        elif [ -n "$vadj_mod_files" ]; then
+            adj_error="在系统目录发现模块（$vadj_mod_files）但未加载到内核，且未找到 debugfs 节点"
+        elif [ -n "$vadj_platform_dev" ]; then
+            adj_error="设备树存在 $vadj_platform_dev 节点，但内核未内置或未加载 qcom_voltage_adj 驱动"
+        else
+            adj_error="未在 debugfs、内核模块目录或设备树中发现 qcom_voltage_adj 接口（当前机型/内核可能未启用该功能）"
+        fi
+    fi
+    emit_adjustment_status
+
+    if [ -r "$session/boot-cpuss-idx" ]; then
+        printf 'FIRST_SDAM_IDX=%s\n' "$(cat "$session/boot-cpuss-idx")"
+    fi
+
+    read_reg_7151 "$dbg" "$vadj_spmi_parent"
+    printf 'REGMAP_NODE=%s\n' "$regmap_node"
+    printf 'REG_7151=%s\n' "$reg_7151"
+}
+
+emit_status_partitions() {
+    if pdp_dev=$(find_pdp_cdb); then
+        printf 'PDP_CDB_PATH=%s\n' "$pdp_dev"
+        emit_partition_block "$pdp_dev" PDP_CDB_GZB64 PDP_CDB_B64 PDP_CDB_ERROR "读取 pdp_cdb 分区内容失败"
+    else
+        printf 'PDP_CDB_PATH=none\n'
+    fi
+
+    if pdp_fw_dev=$(find_pdp_fw); then
+        printf 'PDP_FW_PATH=%s\n' "$pdp_fw_dev"
+        emit_partition_block "$pdp_fw_dev" PDP_FW_GZB64 PDP_FW_B64 PDP_FW_ERROR "读取 pdp 分区内容失败"
+    else
+        printf 'PDP_FW_PATH=none\n'
+    fi
+
+    if cdt_dev=$(find_cdt); then
+        printf 'CDT_PATH=%s\n' "$cdt_dev"
+        if dd if="$cdt_dev" bs=1024 count=1 2>/dev/null | base64 | tr -d '\n' > "$work/cdt.b64" && [ -s "$work/cdt.b64" ]; then
+            printf 'CDT_B64_BEGIN\n'
+            cat "$work/cdt.b64"
+            printf '\nCDT_B64_END\n'
+        else
+            printf 'CDT_ERROR=读取 cdt 分区内容失败\n'
+        fi
+    else
+        printf 'CDT_PATH=none\n'
+    fi
+}
+
+emit_status_scmi_and_baseline() {
+    if read_scmi_to_file "$work/scmi.csv" "$work/scmi-recheck.csv" "$dbg" 2> "$work/scmi.err"; then
+        printf 'SCMI_STATUS=ok\n'
+        printf 'SCMI_SOURCE=%s\n' "$scmi_source"
+        printf 'SCMI_BEGIN\n'
+        awk '1' "$work/scmi.csv"
+        printf 'SCMI_END\n'
+        if [ -s "$work/scmi-recheck.csv" ]; then
+            printf 'SCMI_RECHECK_BEGIN\n'
+            awk '1' "$work/scmi-recheck.csv"
+            printf 'SCMI_RECHECK_END\n'
+        fi
+    else
+        printf 'SCMI_STATUS=error\n'
+        printf 'SCMI_SOURCE=none\n'
+        printf 'SCMI_ERROR=%s\n' "$(tr '\n' ' ' < "$work/scmi.err" | tr -s ' ')"
+    fi
+
+    if [ -s "$persistent/stock-baseline.csv" ]; then
+        printf 'BASELINE_SOURCE=voltset\n'
+        printf 'BASELINE_BEGIN\n'
+        awk '1' "$persistent/stock-baseline.csv"
+        printf 'BASELINE_END\n'
+    elif [ -r "$suntuner_baseline" ] && [ -s "$suntuner_baseline" ]; then
+        printf 'BASELINE_SOURCE=suntuner\n'
+        printf 'BASELINE_BEGIN\n'
+        awk '1' "$suntuner_baseline"
+        printf 'BASELINE_END\n'
+    else
+        printf 'BASELINE_SOURCE=none\n'
+    fi
+}
+
+run_status() {
+    [ "$#" = 0 ] || die "status 参数无效"
+    emit_status_device_header
+    emit_status_adjustment_and_regmap
+    emit_status_partitions
+    emit_status_scmi_and_baseline
+    emit_system_probe "$dbg" "$vadj_mod_loaded" "$vadj_mod_files"
 }
 
 [ "$(id -u)" = 0 ] || die "需要 Root 权限"
@@ -1483,125 +1640,7 @@ work=$(mktemp -d "$root/work.XXXXXXXX")
 
 case "$action" in
     status)
-        [ "$#" = 0 ] || die "status 参数无效"
-        soc_model=$(getprop ro.soc.model 2>/dev/null || printf 'unknown')
-        device_model=$(getprop ro.product.model 2>/dev/null || printf 'unknown')
-        device_name=$(getprop ro.product.device 2>/dev/null || printf 'unknown')
-        slot=$(getprop ro.boot.slot_suffix 2>/dev/null || printf '')
-        kernel=$(uname -r)
-        page_size=$(kernel_page_size 2>/dev/null || printf 'unknown')
-        scmi_asset=$(scmi_module_asset 2>/dev/null || printf 'none')
-
-        printf 'BOOT_ID=%s\n' "$boot"
-        printf 'SOC_MODEL=%s\n' "$soc_model"
-        printf 'DEVICE_MODEL=%s\n' "$device_model"
-        printf 'DEVICE_NAME=%s\n' "$device_name"
-        printf 'SLOT=%s\n' "$slot"
-        printf 'KERNEL=%s\n' "$kernel"
-        printf 'PAGE_SIZE=%s\n' "$page_size"
-        printf 'SCMI_MODULE_ASSET=%s\n' "$scmi_asset"
-        if [ -r "$session/previous-target-idx" ]; then
-            printf 'PREVIOUS_TARGET_IDX=%s\n' "$(cat "$session/previous-target-idx")"
-        fi
-        if [ -n "$last_set_idx" ] && [ "$last_set_boot" = "$boot" ]; then
-            printf 'STAGED_THIS_BOOT_IDX=%s\n' "$last_set_idx"
-        fi
-
-        discover_vadj_platform
-        discover_sdam2_nvmem
-        vadj_mod_loaded=0
-        if grep -qE '(^|[[:space:]])qcom_voltage_adj([[:space:]]|$)' /proc/modules 2>/dev/null ||
-            [ -d /sys/module/qcom_voltage_adj ] ||
-            [ -d /sys/bus/platform/drivers/qcom_voltage_adj ]; then
-            vadj_mod_loaded=1
-        fi
-        vadj_mod_files=$(
-            for d in /vendor_dlkm/lib/modules /vendor/lib/modules /system_dlkm/lib/modules /lib/modules; do
-                [ -d "$d" ] && find "$d" -maxdepth 3 -iname '*voltage*adj*.ko*' 2>/dev/null || true
-            done | sort -u | head -n 8 | awk 'NF { printf "%s%s", (c++ ? "," : ""), $0 }'
-        )
-
-        probe_adjustment
-        if [ "$adj_available" = 0 ] && [ -z "$adj_error" ]; then
-            if [ "$vadj_mod_loaded" = 1 ]; then
-                adj_error="内核已加载 qcom_voltage_adj 驱动，但无法挂载或访问 debugfs 节点（请检查内核 CONFIG_DEBUG_FS 或 SELinux 限制）"
-            elif [ -n "$vadj_mod_files" ]; then
-                adj_error="在系统目录发现模块（$vadj_mod_files）但未加载到内核，且未找到 debugfs 节点"
-            elif [ -n "$vadj_platform_dev" ]; then
-                adj_error="设备树存在 $vadj_platform_dev 节点，但内核未内置或未加载 qcom_voltage_adj 驱动"
-            else
-                adj_error="未在 debugfs、内核模块目录或设备树中发现 qcom_voltage_adj 接口（当前机型/内核可能未启用该功能）"
-            fi
-        fi
-        emit_adjustment_status
-
-        if [ -r "$session/boot-cpuss-idx" ]; then
-            printf 'FIRST_SDAM_IDX=%s\n' "$(cat "$session/boot-cpuss-idx")"
-        fi
-
-        read_reg_7151 "$dbg" "$vadj_spmi_parent"
-        printf 'REGMAP_NODE=%s\n' "$regmap_node"
-        printf 'REG_7151=%s\n' "$reg_7151"
-
-        if pdp_dev=$(find_pdp_cdb); then
-            printf 'PDP_CDB_PATH=%s\n' "$pdp_dev"
-            emit_partition_block "$pdp_dev" PDP_CDB_GZB64 PDP_CDB_B64 PDP_CDB_ERROR "读取 pdp_cdb 分区内容失败"
-        else
-            printf 'PDP_CDB_PATH=none\n'
-        fi
-
-        if pdp_fw_dev=$(find_pdp_fw); then
-            printf 'PDP_FW_PATH=%s\n' "$pdp_fw_dev"
-            emit_partition_block "$pdp_fw_dev" PDP_FW_GZB64 PDP_FW_B64 PDP_FW_ERROR "读取 pdp 分区内容失败"
-        else
-            printf 'PDP_FW_PATH=none\n'
-        fi
-
-        if cdt_dev=$(find_cdt); then
-            printf 'CDT_PATH=%s\n' "$cdt_dev"
-            if dd if="$cdt_dev" bs=1024 count=1 2>/dev/null | base64 | tr -d '\n' > "$work/cdt.b64" && [ -s "$work/cdt.b64" ]; then
-                printf 'CDT_B64_BEGIN\n'
-                cat "$work/cdt.b64"
-                printf '\nCDT_B64_END\n'
-            else
-                printf 'CDT_ERROR=读取 cdt 分区内容失败\n'
-            fi
-        else
-            printf 'CDT_PATH=none\n'
-        fi
-
-        if read_scmi_to_file "$work/scmi.csv" "$work/scmi-recheck.csv" "$dbg" 2> "$work/scmi.err"; then
-            printf 'SCMI_STATUS=ok\n'
-            printf 'SCMI_SOURCE=%s\n' "$scmi_source"
-            printf 'SCMI_BEGIN\n'
-            awk '1' "$work/scmi.csv"
-            printf 'SCMI_END\n'
-            if [ -s "$work/scmi-recheck.csv" ]; then
-                printf 'SCMI_RECHECK_BEGIN\n'
-                awk '1' "$work/scmi-recheck.csv"
-                printf 'SCMI_RECHECK_END\n'
-            fi
-        else
-            printf 'SCMI_STATUS=error\n'
-            printf 'SCMI_SOURCE=none\n'
-            printf 'SCMI_ERROR=%s\n' "$(tr '\n' ' ' < "$work/scmi.err" | tr -s ' ')"
-        fi
-
-        if [ -s "$persistent/stock-baseline.csv" ]; then
-            printf 'BASELINE_SOURCE=voltset\n'
-            printf 'BASELINE_BEGIN\n'
-            awk '1' "$persistent/stock-baseline.csv"
-            printf 'BASELINE_END\n'
-        elif [ -r "$suntuner_baseline" ] && [ -s "$suntuner_baseline" ]; then
-            printf 'BASELINE_SOURCE=suntuner\n'
-            printf 'BASELINE_BEGIN\n'
-            awk '1' "$suntuner_baseline"
-            printf 'BASELINE_END\n'
-        else
-            printf 'BASELINE_SOURCE=none\n'
-        fi
-
-        emit_system_probe "$dbg" "$vadj_mod_loaded" "$vadj_mod_files"
+        run_status "$@"
         ;;
 
     quick_status)
