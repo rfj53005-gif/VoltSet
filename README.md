@@ -1,4 +1,4 @@
-# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.10`)
+# VoltSet · SM8850 OEM Set + Adreno GPU 降压与稳定性工具 (`v0.6.11`)
 
 面向 **Qualcomm Snapdragon 8 Elite Gen 5 (`SM8850` / 6.12 Android 16)** 的纯本地 Root 降压、硬件限位分析、功耗监测与稳定性验证工具，同时提供 **Android 客户端 (Jetpack Compose)** 与 **KernelSU WebUI 模块 (`voltset-sm8850-ksu`)**。
 
@@ -6,6 +6,15 @@
 > **仅限个人调试与研究。** 降压、超频或修改 `vendor_boot` GPU 频率电压表存在黑屏、死机、重启或无法开机的风险；**GPU 修改强烈建议先导出原厂备份，并确认设备已解除或处理好 AVB (`vbmeta`) 校验。**
 
 ---
+
+## v0.6.11 变更
+
+- **系统电源轨只读解析（CPR Rails / `vsetcpr`）**：新增只读 XBL / `xbl_config` / QFPROM CPRF 电源轨电压表解码与展示（支持 Android 客户端与 KernelSU WebUI 双端及跨端黄金契约校验）。
+- **三大原生工具 Rust 重写**：`vsetns`、`vsetqpt`、`vsetcpr` 全部重写为零外部 crate 依赖的静态链接 `aarch64-unknown-linux-musl` Rust 二进制（16 KiB 页对齐），并在 SM8850 真机完成与原 C 版字节/协议对拍验证，新增 18 项宿主机 `cargo test` 单元测试（各 `Makefile` 仍保留 `c-fallback` 目标）。
+- **稳定性与并发修复**：
+  - 修复 `voltset.sh` 并发读取 `read_power_records` / `read_auto_restore` 时的排他锁冲突，改用 Android Toybox 兼容的 `flock -s -n` 有限重试循环。
+  - 修复 Android 端功耗记录双写竞态（`Mutex` 串行化并提示错误）、WebUI 旁路写盘、`LiveTelemetryHub` 启动竞态，以及 GPU 本机基线非原子/主线程 I/O 问题；补全 `ksu-module/customize.sh` 的 `vsetcpr` 权限。
+- **架构与源码模块化重构**：统一 Kotlin (`DeviceSnapshotAssembler`) 与 JS (`applyBaselineToSnapshot`) 的快照与基线重算管线；拆解 `VoltSetViewModel` 与三大 Compose 页面（`VoltageScreen` / `GpuEditorScreen` / `SetsScreen`）并共享图表原语；将 KSU WebUI 拆分为 `ksu-module/webroot/src/` 源码模块并新增确定性打包脚本 `scripts/bundle-webui.mjs`。
 
 ## v0.6.10 变更
 
@@ -31,7 +40,7 @@
 
 ---
 
-## 核心功能 (`v0.6.10`)
+## 核心功能 (`v0.6.11`)
 
 ### 1. CPU OEM Set 1–7 切换与双核簇实时频压解析
 - 通过 `XBL/PDP -> PMK8850 SDAM2 (0x7151) -> pdp_cdb OEM Set 1–7` 实现免刷 `pdp` 分区的官方降压档位切换（切换需重启生效）。
@@ -41,6 +50,7 @@
   - **SCMI 计划电压读取与交互式平滑频压曲线**：优先直读内核 `debugfs/energy_model`（零 `.ko`、全内核通用），不支持时自动切换匹配 `kmi` / 4K/16K 页大小的内嵌内核模块；客户端内置 **小核 PDP0 / 大核 PDP1 全频点平滑拟合曲线**，支持 **频压曲线 (`mV`) / 降压差值 (`ΔmV`) / 硬件限位 (`[floor, ceil]`)** 三视图切换与逐档底线余量点选。
   - **`cdt` Key 7 检测**：识别工业测试档 (`SLT+ACD`)，防止与 OEM Set 叠加造成过度欠压。
   - **CPRH 老化熔丝校准 (`QFPROM`)**：结合 `socinfo` 与老化熔丝位判断芯片长期老化裕量与飘移趋势。
+  - **系统电源轨只读解析（`vsetcpr` / CPR Rails）**：基于 XBL、`xbl_config` 与 QFPROM 熔丝只读解析系统各供电轨电压表（`stock` / `Key 7` / `SLT` 偏移），供参考核对。
 
 ### 2. CPU 稳定性压测与异常重启诊断 (`CpuStress`)
 - 应用内置 **CPU 确定性压测引擎**：
@@ -51,7 +61,7 @@
 - 自动采集并警告上次启动 **`boot_reason`**（如 `kernel_panic` / `watchdog`）与 **`/sys/fs/pstore` 崩溃日志**，帮助快速定位极限降压导致的异常重启。
 
 ### 3. QPT 原生流式功耗监测与温度追踪 (`vsetqpt`)
-- 内嵌 `arm64-v8a` 原生 C 采样器 **`vsetqpt`**（基于 `CLOCK_BOOTTIME` 与内核 sysfs）：
+- 内嵌 `arm64-v8a` 静态 Rust 原生采样器 **`vsetqpt`**（基于 `CLOCK_BOOTTIME`、内核 sysfs 与私有 mount namespace 下的 PMIC regmap）：
   - 毫秒级流式采集 `cpu-m` / `cpu-l` / `gpu` / `nsp` 电源轨功耗（能量寄存器优先，`power_uw` 自动兜底）。
   - 同步采集 **CPU 双簇实时频率** 与 **SoC/CPU 热敏温区温度 (`TEMP_CPU_MC`)**。
   - Android 客户端与 KernelSU WebUI 均支持 **实时功耗曲线 (Sparkline)** 与 **双端互通的 Set 1–7 历史功耗记录**（12 列 CSV 持久化，向后兼容旧 9 列格式）。只有 SCMI 唯一匹配且与当前档位一致时才允许按 Set 归档；仅有 SDAM、依赖提示消歧、存在冲突或因 CDT Key 7 无法核对时仍可查看功耗。
@@ -76,10 +86,11 @@
 
 - [app/](app/) — Android 客户端源码（Kotlin + Jetpack Compose + Unit Tests）
 - [app/src/main/assets/backend/voltset.sh](app/src/main/assets/backend/voltset.sh) — 核心 Root POSIX `/system/bin/sh` 后端脚本
-- [native/qpt/](native/qpt/) — 原生 `vsetqpt` 功耗/频率/温度流式采样器
-- [native/vsetns/](native/vsetns/) — 原生 Root mount-namespace debugfs 工具
-- [ksu-module/](ksu-module/) — KernelSU WebUI 模块（`webroot/` + `boot-completed.sh` + Node 测试）
-- [shared-fixtures/](shared-fixtures/) — Android Kotlin 与 WebUI JS 跨语言黄金契约测试样例
+- [native/rust/](native/rust/) — 零外部依赖 Rust 原生工作区（`vsetns` / `vsetqpt` / `vsetcpr`，静态交叉编译至 `aarch64-unknown-linux-musl`）
+- [native/qpt/](native/qpt/)、[native/vsetns/](native/vsetns/)、[native/cpr_rails/](native/cpr_rails/) — 原生二进制构建入口、`prebuilt/arm64-v8a/` 产物与 C 回退源码/安全测试
+- [ksu-module/](ksu-module/) — KernelSU WebUI 模块（`webroot/src/` 源码模块 + 打包产物 + `boot-completed.sh` + Node 测试）
+- [shared-fixtures/](shared-fixtures/) — Android Kotlin 与 WebUI JS 跨语言黄金契约测试样例（状态快照与 CPR Rails）
+- [scripts/bundle-webui.mjs](scripts/bundle-webui.mjs) — 零依赖 WebUI 确定性打包与 `--check` 一致性校验脚本
 - [scripts/build-ksu-module.sh](scripts/build-ksu-module.sh) — KernelSU ZIP 打包脚本（统一读取 [version.properties](version.properties)）
 
 ---
@@ -88,12 +99,16 @@
 
 版本统一由根目录 [version.properties](version.properties) 管理。
 
-### 1. 编译原生 `arm64-v8a` 二进制
-需要设置 `ANDROID_NDK_HOME`（或 `ANDROID_HOME` 下的 NDK）：
+### 1. 编译原生 `arm64-v8a` 二进制（Rust，静态链接）
+需要安装 Rust `aarch64-unknown-linux-musl` 目标（含 `rust-lld`）：
 ```bash
-ANDROID_NDK_HOME=/path/to/Android/Sdk/ndk/<version> make -C native/qpt -B
-ANDROID_NDK_HOME=/path/to/Android/Sdk/ndk/<version> make -C native/vsetns -B
+make -C native/vsetns -B
+make -C native/qpt -B
+make -C native/cpr_rails -B
+# 或直接构建整个 Rust 工作区：
+cargo build --manifest-path native/rust/Cargo.toml --release --target aarch64-unknown-linux-musl
 ```
+如需回退 NDK C 构建，可设置 `ANDROID_NDK_HOME` 后在对应目录执行 `make c-fallback`。
 
 ### 2. 运行全套验证测试
 ```bash
@@ -102,15 +117,22 @@ sh -n app/src/main/assets/backend/voltset.sh
 sh -n ksu-module/boot-completed.sh ksu-module/action.sh ksu-module/customize.sh ksu-module/uninstall.sh
 bash -n scripts/build-ksu-module.sh
 
-# 2) Node.js 跨端核心一致性 + 后端行为 + WebUI DOM 测试
+# 2) WebUI 源码打包一致性校验
+node scripts/bundle-webui.mjs --check
+
+# 3) Rust 原生工具宿主机单元测试 & C 参考安全测试
+cargo test --manifest-path native/rust/Cargo.toml
+python3 native/cpr_rails/test_cpr_rails_tool.py
+
+# 4) Node.js 跨端核心一致性 + 后端行为 + WebUI DOM 测试
 node --test ksu-module/test/core.test.mjs ksu-module/test/backend.test.mjs
 
-# 3) Android JVM 单元测试、Release APK 构建与 Release Lint
+# 5) Android JVM 单元测试、Release APK 构建与 Release Lint
 ./gradlew :app:testDebugUnitTest :app:assembleRelease :app:lintRelease --console=plain
 ```
 
 ### 3. 打包 KernelSU WebUI 模块
 ```bash
 ./scripts/build-ksu-module.sh
-# 输出产物：build/ksu/VoltSet-KSU-v0.6.10.zip（文件名随 version.properties 自动更新）
+# 输出产物：build/ksu/VoltSet-KSU-v0.6.11.zip（文件名随 version.properties 自动更新）
 ```
