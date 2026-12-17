@@ -1,5 +1,7 @@
 package io.voltset.sm8850.ui
 
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,9 +25,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -283,4 +288,254 @@ internal fun CurveLegendItem(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
+}
+
+internal data class CurvePlotArea(
+    val padLeftPx: Float,
+    val padRightPx: Float,
+    val padTopPx: Float,
+    val padBottomPx: Float,
+    val widthPx: Float,
+    val heightPx: Float,
+) {
+    val chartWidth: Float get() = (widthPx - padLeftPx - padRightPx).coerceAtLeast(1f)
+    val chartHeight: Float get() = (heightPx - padTopPx - padBottomPx).coerceAtLeast(1f)
+    val axisY: Float get() = padTopPx + chartHeight
+    val rightX: Float get() = widthPx - padRightPx
+
+    fun yOfIndex(index: Int, count: Int): Float {
+        if (count <= 1) return padTopPx + chartHeight / 2f
+        return padTopPx + chartHeight - (index.toFloat() / (count - 1)) * chartHeight
+    }
+
+    fun xOfValue(value: Float, minX: Float, maxX: Float): Float {
+        val span = (maxX - minX).let { if (it == 0f) 1f else it }
+        return padLeftPx + ((value - minX) / span) * chartWidth
+    }
+
+    fun pickNearestRowIndex(touchY: Float, count: Int): Int {
+        if (count <= 1) return 0
+        val raw = ((padTopPx + chartHeight - touchY) / chartHeight) * (count - 1)
+        return raw.roundToInt().coerceIn(0, count - 1)
+    }
+}
+
+internal data class CurveAxisRange(
+    val rawMin: Float,
+    val rawMax: Float,
+    val span: Float,
+    val min: Float,
+    val max: Float,
+)
+
+internal fun computeCurveXRange(
+    values: List<Float>,
+    minSpan: Float = 1f,
+    padLowRatio: Float = 0.05f,
+    padHighRatio: Float = 0.06f,
+    symmetricZeroSpan: Float? = null,
+): CurveAxisRange {
+    val rawMin = values.minOrNull() ?: 0f
+    val rawMax = values.maxOrNull() ?: 1f
+    val span = (rawMax - rawMin).coerceAtLeast(minSpan)
+    val (min, max) = if (symmetricZeroSpan != null && rawMax == rawMin) {
+        val half = symmetricZeroSpan / 2f
+        (rawMin - half) to (rawMax + half)
+    } else {
+        (rawMin - span * padLowRatio) to (rawMax + span * padHighRatio)
+    }
+    return CurveAxisRange(
+        rawMin = rawMin,
+        rawMax = rawMax,
+        span = span,
+        min = min,
+        max = max,
+    )
+}
+
+/**
+ * Keeps a fitted active curve from falsely crossing the fitted baseline when every shared raw
+ * point lies strictly on one side (<= or >=) of the raw baseline.
+ */
+internal fun clampFittedSeriesToBaseline(
+    rawBase: List<Pair<Int, Float>>,
+    rawActive: List<Pair<Int, Float>>,
+    fitBase: List<Pair<Int, Float>>,
+    fitActive: List<Pair<Int, Float>>,
+): List<Pair<Int, Float>> {
+    val rawBaseMap = rawBase.toMap()
+    val rawActMap = rawActive.toMap()
+    val fitBaseMap = fitBase.toMap()
+    val shared = rawActMap.keys.filter { it in rawBaseMap && it in fitBaseMap }
+    if (shared.isEmpty()) return fitActive
+    val allLe = shared.all { rawActMap.getValue(it) <= rawBaseMap.getValue(it) }
+    val allGe = shared.all { rawActMap.getValue(it) >= rawBaseMap.getValue(it) }
+    return when {
+        allLe -> fitActive.map { (idx, v) ->
+            val bv = fitBaseMap[idx]
+            idx to if (bv != null) minOf(v, bv) else v
+        }
+        allGe -> fitActive.map { (idx, v) ->
+            val bv = fitBaseMap[idx]
+            idx to if (bv != null) maxOf(v, bv) else v
+        }
+        else -> fitActive
+    }
+}
+
+internal data class NiceMvBounds(
+    val lowMv: Int,
+    val midMv: Int,
+    val highMv: Int,
+)
+
+internal fun computeNiceMvBounds(values: List<Int>, step: Int = 50): NiceMvBounds {
+    val safeStep = step.coerceAtLeast(1)
+    val minVal = values.minOrNull() ?: 0
+    val maxVal = values.maxOrNull() ?: 0
+    val low = (minVal / safeStep) * safeStep
+    val high = (((maxVal + safeStep - 1) / safeStep) * safeStep).coerceAtLeast(low + safeStep)
+    return NiceMvBounds(lowMv = low, midMv = (low + high) / 2, highMv = high)
+}
+
+internal fun createChartTextPaint(
+    color: Color,
+    textSizePx: Float,
+    align: AndroidPaint.Align,
+    bold: Boolean = false,
+): AndroidPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+    this.color = color.toArgb()
+    this.textSize = textSizePx
+    this.textAlign = align
+    this.typeface = if (bold) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.MONOSPACE
+}
+
+internal fun DrawScope.drawHorizontalGridLines(
+    inset: Float,
+    width: Float,
+    height: Float,
+    divisions: Int,
+    color: Color,
+    strokeWidthDp: Float = 1f,
+) {
+    val steps = divisions.coerceAtLeast(1)
+    for (g in 0..steps) {
+        val y = inset + height * g / steps.toFloat()
+        drawLine(color, Offset(inset, y), Offset(inset + width, y), strokeWidthDp.dp.toPx())
+    }
+}
+
+internal fun DrawScope.drawCurveAxesAndGrid(
+    plot: CurvePlotArea,
+    xRange: CurveAxisRange,
+    xTicks: List<Pair<Float, String>>,
+    yLabels: List<String>,
+    selectedIndex: Int,
+    gridColor: Color,
+    tickColor: Color,
+    xLabelPaint: AndroidPaint,
+    yLabelPaintNormal: AndroidPaint,
+    yLabelPaintActive: AndroidPaint,
+    rotateXLabels: Boolean = false,
+    horizontalGuideAlpha: Float = 0.28f,
+    horizontalGuideWidthDp: Float = 1f,
+    yTickAlpha: Float = 0.55f,
+    yTickWidthDp: Float = 1f,
+) {
+    val dashedGrid = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()))
+
+    for ((xv, label) in xTicks) {
+        val x = plot.xOfValue(xv, xRange.min, xRange.max)
+        drawLine(
+            color = gridColor.copy(alpha = 0.55f),
+            start = Offset(x, plot.padTopPx),
+            end = Offset(x, plot.axisY),
+            strokeWidth = 1.dp.toPx(),
+            pathEffect = dashedGrid,
+        )
+        drawLine(
+            color = tickColor.copy(alpha = 0.55f),
+            start = Offset(x, plot.axisY),
+            end = Offset(x, plot.axisY + 3.dp.toPx()),
+            strokeWidth = 1.dp.toPx(),
+        )
+        if (rotateXLabels) {
+            val labelY = plot.axisY + 12.dp.toPx()
+            drawContext.canvas.nativeCanvas.apply {
+                save()
+                rotate(-32f, x, labelY)
+                drawText(label, x + 4.dp.toPx(), labelY, xLabelPaint)
+                restore()
+            }
+        } else {
+            drawContext.canvas.nativeCanvas.drawText(
+                label,
+                x,
+                plot.axisY + 15.dp.toPx(),
+                xLabelPaint,
+            )
+        }
+    }
+
+    drawLine(
+        color = gridColor,
+        start = Offset(plot.padLeftPx, plot.padTopPx),
+        end = Offset(plot.padLeftPx, plot.axisY),
+        strokeWidth = 1.dp.toPx(),
+    )
+    drawLine(
+        color = gridColor,
+        start = Offset(plot.padLeftPx, plot.axisY),
+        end = Offset(plot.rightX, plot.axisY),
+        strokeWidth = 1.dp.toPx(),
+    )
+
+    yLabels.forEachIndexed { i, label ->
+        val y = plot.yOfIndex(i, yLabels.size)
+        drawLine(
+            color = gridColor.copy(alpha = horizontalGuideAlpha),
+            start = Offset(plot.padLeftPx, y),
+            end = Offset(plot.rightX, y),
+            strokeWidth = horizontalGuideWidthDp.dp.toPx(),
+        )
+        drawLine(
+            color = tickColor.copy(alpha = yTickAlpha),
+            start = Offset(plot.padLeftPx - 3.dp.toPx(), y),
+            end = Offset(plot.padLeftPx, y),
+            strokeWidth = yTickWidthDp.dp.toPx(),
+        )
+        val paint = if (i == selectedIndex) yLabelPaintActive else yLabelPaintNormal
+        drawContext.canvas.nativeCanvas.drawText(
+            label,
+            plot.padLeftPx - 6.dp.toPx(),
+            y + paint.textSize * 0.35f,
+            paint,
+        )
+    }
+}
+
+internal fun DrawScope.drawHorizontalCrosshair(
+    plot: CurvePlotArea,
+    y: Float,
+    color: Color,
+) {
+    drawLine(
+        color = color.copy(alpha = 0.65f),
+        start = Offset(plot.padLeftPx, y),
+        end = Offset(plot.rightX, y),
+        strokeWidth = 1.dp.toPx(),
+        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
+    )
+}
+
+internal fun DrawScope.drawOutlinedScatterPoint(
+    center: Offset,
+    radiusDp: Float,
+    fillColor: Color,
+    haloColor: Color,
+    haloExtraDp: Float = 0.8f,
+) {
+    val r = radiusDp.dp.toPx()
+    drawCircle(color = haloColor, radius = r + haloExtraDp.dp.toPx(), center = center)
+    drawCircle(color = fillColor, radius = r, center = center)
 }

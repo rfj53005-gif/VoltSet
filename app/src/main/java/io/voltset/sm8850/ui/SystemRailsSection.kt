@@ -516,9 +516,10 @@ private fun RailDetailChart(
         if (showComparison) levels.flatMap { listOf(it.stockHiMv, it.key7HiMv) }
         else levels.map { it.stockHiMv }
     }
-    val lowMv = (allMv.min() / 50) * 50
-    val highMv = (((allMv.max() + 49) / 50) * 50).coerceAtLeast(lowMv + 50)
-    val midMv = (lowMv + highMv) / 2
+    val bounds = remember(allMv) { computeNiceMvBounds(allMv, step = 50) }
+    val lowMv = bounds.lowMv
+    val highMv = bounds.highMv
+    val midMv = bounds.midMv
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -559,10 +560,7 @@ private fun RailDetailChart(
                     val bottomY = inset + h
                     val n = levels.size
 
-                    for (g in 0..2) {
-                        val y = inset + h * g / 2f
-                        drawLine(gridColor, Offset(inset, y), Offset(inset + w, y), 1.dp.toPx())
-                    }
+                    drawHorizontalGridLines(inset, w, h, divisions = 2, color = gridColor)
 
                     fun pt(idx: Int, mv: Int): Offset {
                         val x = inset + w * idx.toFloat() / (n - 1).coerceAtLeast(1)
