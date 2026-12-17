@@ -1,5 +1,5 @@
 [workspace]
-members = ["vsetns", "vsetqpt"]
+members = ["vsetns", "vsetqpt", "vsetcpr"]
 resolver = "2"
 
 [profile.release]

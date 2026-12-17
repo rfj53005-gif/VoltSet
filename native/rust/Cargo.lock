@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "vsetcpr"
+version = "0.1.0"
+
+[[package]]
 name = "vsetns"
 version = "0.1.0"
 
