@@ -17,6 +17,7 @@ if [ -d "$MODPATH/backend" ]; then
         set_perm "$MODPATH/backend/bin" 0 0 0755
         [ -f "$MODPATH/backend/bin/vsetns" ] && set_perm "$MODPATH/backend/bin/vsetns" 0 0 0755
         [ -f "$MODPATH/backend/bin/vsetqpt" ] && set_perm "$MODPATH/backend/bin/vsetqpt" 0 0 0755
+        [ -f "$MODPATH/backend/bin/vsetcpr" ] && set_perm "$MODPATH/backend/bin/vsetcpr" 0 0 0755
     fi
     if [ -d "$MODPATH/backend/modules" ]; then
         find "$MODPATH/backend/modules" -type d -exec chmod 0755 {} +

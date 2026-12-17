@@ -9,11 +9,13 @@ import io.voltset.sm8850.core.GpuLevelValue
 import io.voltset.sm8850.core.GpuRow
 import io.voltset.sm8850.core.GpuTableId
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal data class GpuEditorState(
     val snapshot: GpuSnapshot? = null,
@@ -59,7 +61,7 @@ internal class GpuEditorViewModel(application: Application) : AndroidViewModel(a
         viewModelScope.launch {
             try {
                 val snapshot = backend.readCurrent()
-                val localBaseline = baselineStore.load(snapshot)
+                val localBaseline = withContext(Dispatchers.IO) { baselineStore.load(snapshot) }
                 val sameSource = previous.snapshot?.sameSource(snapshot) == true
                 if (!sameSource) {
                     undo.clear()
@@ -98,18 +100,21 @@ internal class GpuEditorViewModel(application: Application) : AndroidViewModel(a
     fun saveLocalBaseline() {
         val current = _state.value
         val snapshot = current.snapshot ?: return
-        runCatching {
-            baselineStore.save(snapshot)
-        }.onSuccess { saved ->
-            _state.update {
-                it.copy(
-                    localBaseline = saved,
-                    useLocalBaseline = true,
-                    message = "已将当前镜像频压表保存为本机原厂基准",
-                )
+        viewModelScope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { baselineStore.save(snapshot) }
+                _state.update {
+                    it.copy(
+                        localBaseline = saved,
+                        useLocalBaseline = true,
+                        message = "已将当前镜像频压表保存为本机原厂基准",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Exception) {
+                _state.update { it.copy(message = err.message ?: "保存本机原厂基准失败") }
             }
-        }.onFailure { err ->
-            _state.update { it.copy(message = err.message ?: "保存本机原厂基准失败") }
         }
     }
 

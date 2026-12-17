@@ -1196,3 +1196,135 @@ test('backend cpr_rails installs vsetcpr helper and passes xbl, qfprom, xbl_conf
   const parsed = C.parseCprRails(res.stdout);
   assert.equal(parsed.rails[0].levels[0].key7LoMv, 464);
 });
+
+test('backend read_power_records and read_auto_restore share flock -s concurrently without lock contention', async (t) => {
+  const f = fixture(t);
+  const validCsv = '3,3,32,500,700,1200,150,0,1700000000000,1900,2600,432\n';
+  const b64Valid = Buffer.from(validCsv, 'utf8').toString('base64');
+  const writeOk = f.backend('write_power_records', b64Valid);
+  assert.equal(writeOk.status, 0, writeOk.stderr);
+  f.write(CONF, 'ENABLED=1\nTARGET_SET=6\n');
+  f.write(STATUS, 'action=refreshed\ntarget_set=6\n');
+
+  const lockPath = f.at(DATA + '/lock');
+  const bundle = f.at('/data/adb/modules/voltset/backend');
+  const script = bundle + '/voltset.sh';
+  const env = { ...process.env, PATH: f.at('/bin') + ':' + process.env.PATH };
+
+  const holder = execFile(
+    '/bin/sh',
+    ['-c', 'exec 9>"$1"; flock -s 9; echo LOCKED; sleep 2', 'sh', lockPath],
+    { env },
+  );
+  await new Promise((resolve, reject) => {
+    holder.once('error', reject);
+    holder.stdout.once('data', () => resolve());
+  });
+
+  const runAsync = (action) => new Promise((resolve) => {
+    execFile('/bin/sh', [script, bundle, action], { env, encoding: 'utf8' }, (err, stdout, stderr) => {
+      resolve({ status: err ? (err.code ?? 1) : 0, stdout, stderr });
+    });
+  });
+
+  try {
+    const results = await Promise.all([
+      runAsync('read_power_records'),
+      runAsync('read_auto_restore'),
+      runAsync('read_power_records'),
+      runAsync('read_auto_restore'),
+    ]);
+    for (const r of results) {
+      assert.equal(r.status, 0, r.stderr);
+    }
+    assert.match(results[0].stdout, /3,3,32,500,700,1200,150,0,1700000000000,1900,2600,432/);
+    assert.match(results[1].stdout, /target_set=6/);
+
+    // Exclusive write commands must still reject when a shared lock is held.
+    const blockedWrite = f.backend('write_power_records', b64Valid);
+    assert.notEqual(blockedWrite.status, 0);
+    assert.match(blockedWrite.stderr, /另一项 Root 操作正在进行/);
+  } finally {
+    holder.kill();
+  }
+});
+
+test('WebUI persistSavedPowerRecords routes through write_power_records and shows toast on error', async () => {
+  const storage = new Map();
+  const localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+  };
+  const toastNode = { textContent: '', classList: { toggle() {}, add() {}, remove() {} } };
+  const node = () => ({ textContent: '', classList: { toggle() {}, add() {}, remove() {} } });
+  const nodes = new Map([
+    ['toast', toastNode],
+    ['refreshBtn', node()],
+    ['modalBackdrop', node()],
+    ['modalContent', node()],
+    ['modalCancel', node()],
+    ['modalConfirm', node()],
+    ['mainContent', { set innerHTML(_) {} }],
+  ]);
+  const document = { getElementById: (id) => nodes.get(id), querySelectorAll: () => [], addEventListener() {} };
+  const calls = [];
+  let nextErrno = 0;
+  let nextStderr = '';
+  const window = {
+    VoltSetCore: C,
+    addEventListener() {},
+    ksu: {
+      exec(cmd, _opts, cb) {
+        calls.push(cmd);
+        window[cb](nextErrno, '', nextStderr);
+      },
+    },
+  };
+  const errors = [];
+  const mockConsole = { error: (...args) => errors.push(args.join(' ')) };
+
+  vm.runInNewContext(app.replace('  refresh();\n})();', [
+    '  window.testPage = { state, persistSavedPowerRecords };',
+    '})();',
+  ].join('\n')), {
+    document,
+    window,
+    localStorage,
+    btoa,
+    console: mockConsole,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    performance,
+  });
+
+  const sample = {
+    3: {
+      setId: 3,
+      sampleCount: 32,
+      avgCpu0Mw: 500,
+      avgCpu1Mw: 700,
+      avgCpuTotalMw: 1200,
+      avgGpuMw: 150,
+      avgCpu0Khz: 1900,
+      avgCpu1Khz: 2600,
+      avgTempC: 43.2,
+      key7Enabled: false,
+      recordedAtMs: 1700000000000,
+    },
+  };
+
+  const ok = await window.testPage.persistSavedPowerRecords(sample);
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /voltset\.sh.*'write_power_records'/);
+  assert.doesNotMatch(calls[0], /base64 -d >/);
+
+  nextErrno = 1;
+  nextStderr = '写入锁冲突';
+  const failed = await window.testPage.persistSavedPowerRecords(sample);
+  assert.equal(failed, false);
+  assert.equal(errors.length, 1);
+  assert.match(toastNode.textContent, /保存功耗记录失败/);
+});

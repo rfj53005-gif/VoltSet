@@ -10,6 +10,7 @@ import io.voltset.sm8850.core.QptSessionTracker
 import io.voltset.sm8850.core.VoltageDiffRow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -177,7 +178,7 @@ internal object LiveTelemetryHub {
 
     private fun launchStream(previousJob: Job?) {
         val activeBackend = synchronized(lock) { backend } ?: return
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             withContext(NonCancellable) { previousJob?.join() }
             ensureActive()
             try {
@@ -225,5 +226,6 @@ internal object LiveTelemetryHub {
         synchronized(lock) {
             streamJob = job
         }
+        job.start()
     }
 }

@@ -1442,11 +1442,17 @@ esac
 mkdir -p "$root" "$persistent"
 chmod 700 "$root" "$persistent"
 exec 9>"$root/lock"
-if [ "$action" = auto_restore ]; then
-    flock 9 9>&9 || die "开机自动写入无法获取 Root 锁"
-else
-    flock -n 9 9>&9 || die "另一项 Root 操作正在进行，请稍后重试"
-fi
+case "$action" in
+    auto_restore)
+        flock 9 9>&9 || die "开机自动写入无法获取 Root 锁"
+        ;;
+    read_power_records|read_auto_restore)
+        flock -s -w 5 9 9>&9 || die "另一项 Root 操作正在进行，请稍后重试"
+        ;;
+    *)
+        flock -n 9 9>&9 || die "另一项 Root 操作正在进行，请稍后重试"
+        ;;
+esac
 
 # A shared mount, if needed, is owned by this locked operation and covered by cleanup.
 if [ "$needs_debugfs" = 1 ] && [ "${VOLTSET_PRIVATE_NS:-0}" != 1 ] && ! first_debugfs_mount >/dev/null &&

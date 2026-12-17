@@ -1,0 +1,124 @@
+{
+  "slot": "_a",
+  "socModel": "SM8850",
+  "socRev": "2.0",
+  "engine": "v253",
+  "cprRev": 1,
+  "cprHash": "552E44CBF4D549A99BA5B0C9F38B977A",
+  "cprBinEntries": 287,
+  "qfpromRegions": 1,
+  "elapsedUs": 36530,
+  "key7Active": true,
+  "affectedRailCount": 2,
+  "rails": [
+    {
+      "id": 260,
+      "rawName": "VDDA",
+      "code": "EBI",
+      "funcId": 1,
+      "isClosedLoop": false,
+      "hasAgingSensor": false,
+      "stepUv": 4000,
+      "affectedLevels": 2,
+      "minDeltaMv": -24,
+      "maxDeltaMv": -12,
+      "minStockMv": 628,
+      "maxStockMv": 668,
+      "minKey7Mv": 604,
+      "maxKey7Mv": 656,
+      "levels": [
+        {
+          "index": 0,
+          "cornerId": 14,
+          "vlvl": 128,
+          "stockHiMv": 628,
+          "stockLoMv": 628,
+          "key7HiMv": 604,
+          "key7LoMv": 604,
+          "sltMarginUv": -25000,
+          "deltaHiMv": -24
+        },
+        {
+          "index": 1,
+          "cornerId": 18,
+          "vlvl": 256,
+          "stockHiMv": 668,
+          "stockLoMv": 668,
+          "key7HiMv": 656,
+          "key7LoMv": 656,
+          "sltMarginUv": -25000,
+          "deltaHiMv": -12
+        }
+      ]
+    },
+    {
+      "id": 259,
+      "rawName": "GFX",
+      "code": "GFX",
+      "funcId": 4,
+      "isClosedLoop": true,
+      "hasAgingSensor": true,
+      "stepUv": 4000,
+      "affectedLevels": 2,
+      "minDeltaMv": -12,
+      "maxDeltaMv": -12,
+      "minStockMv": 500,
+      "maxStockMv": 1012,
+      "minKey7Mv": 488,
+      "maxKey7Mv": 1000,
+      "levels": [
+        {
+          "index": 0,
+          "cornerId": 3,
+          "vlvl": 50,
+          "stockHiMv": 500,
+          "stockLoMv": 476,
+          "key7HiMv": 488,
+          "key7LoMv": 464,
+          "sltMarginUv": -10000,
+          "deltaHiMv": -12
+        },
+        {
+          "index": 1,
+          "cornerId": 27,
+          "vlvl": 452,
+          "stockHiMv": 1012,
+          "stockLoMv": 996,
+          "key7HiMv": 1000,
+          "key7LoMv": 984,
+          "sltMarginUv": -10000,
+          "deltaHiMv": -12
+        }
+      ]
+    },
+    {
+      "id": 1024,
+      "rawName": "LPI_MX",
+      "code": "LMX",
+      "funcId": 2,
+      "isClosedLoop": true,
+      "hasAgingSensor": false,
+      "stepUv": 4000,
+      "affectedLevels": 0,
+      "minDeltaMv": 0,
+      "maxDeltaMv": 0,
+      "minStockMv": 752,
+      "maxStockMv": 752,
+      "minKey7Mv": 752,
+      "maxKey7Mv": 752,
+      "levels": [
+        {
+          "index": 0,
+          "cornerId": 5,
+          "vlvl": 64,
+          "stockHiMv": 752,
+          "stockLoMv": 752,
+          "key7HiMv": 752,
+          "key7LoMv": 752,
+          "sltMarginUv": 0,
+          "deltaHiMv": 0
+        }
+      ]
+    }
+  ]
+}

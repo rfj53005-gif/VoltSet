@@ -171,6 +171,65 @@ class SharedContractParityTest {
         assertNull(confirmed.copy(qptSession = session.copy(sampleCount = 2)).currentPowerRecord(456))
     }
 
+    @Test
+    fun kotlinCprRailsMatchesSharedGoldenContract() {
+        val fixturesDir = resolveFixturesDir()
+        val rawCpr = File(fixturesDir, "cpr-rails-golden.txt").readText()
+        @Suppress("UNCHECKED_CAST")
+        val expected = SimpleJson.parse(File(fixturesDir, "cpr-rails-expected.json").readText()) as Map<String, Any?>
+
+        val parsed = CprRailParser.parse(rawCpr)
+        assertEquals(expected["slot"], parsed.slot)
+        assertEquals(expected["socModel"], parsed.socModel)
+        assertEquals(expected["socRev"], parsed.socRev)
+        assertEquals(expected["engine"], parsed.engine)
+        assertEquals((expected["cprRev"] as Number).toInt(), parsed.cprRev)
+        assertEquals(expected["cprHash"], parsed.cprHash)
+        assertEquals((expected["cprBinEntries"] as Number).toInt(), parsed.cprBinEntries)
+        assertEquals((expected["qfpromRegions"] as Number).toInt(), parsed.qfpromRegions)
+        assertEquals((expected["elapsedUs"] as Number).toLong(), parsed.elapsedUs)
+        assertEquals(expected["key7Active"], parsed.key7Active)
+        assertEquals((expected["affectedRailCount"] as Number).toInt(), parsed.affectedRailCount)
+        assertFalse(CprRailParser.parse(rawCpr, false).key7Active)
+
+        @Suppress("UNCHECKED_CAST")
+        val expectedRails = expected["rails"] as List<Map<String, Any?>>
+        assertEquals(expectedRails.size, parsed.rails.size)
+        expectedRails.forEachIndexed { idx, expRail ->
+            val actual = parsed.rails[idx]
+            assertEquals((expRail["id"] as Number).toInt(), actual.id)
+            assertEquals(expRail["rawName"], actual.rawName)
+            assertEquals(expRail["code"], descriptorForRail(actual.id, actual.rawName).code)
+            assertEquals((expRail["funcId"] as Number).toInt(), actual.funcId)
+            assertEquals(expRail["isClosedLoop"], actual.isClosedLoop)
+            assertEquals(expRail["hasAgingSensor"], actual.hasAgingSensor)
+            assertEquals((expRail["stepUv"] as Number).toInt(), actual.stepUv)
+            assertEquals((expRail["affectedLevels"] as Number).toInt(), actual.affectedLevels)
+            assertEquals((expRail["minDeltaMv"] as Number).toInt(), actual.minDeltaMv)
+            assertEquals((expRail["maxDeltaMv"] as Number).toInt(), actual.maxDeltaMv)
+            assertEquals((expRail["minStockMv"] as Number).toInt(), actual.minStockMv)
+            assertEquals((expRail["maxStockMv"] as Number).toInt(), actual.maxStockMv)
+            assertEquals((expRail["minKey7Mv"] as Number).toInt(), actual.minKey7Mv)
+            assertEquals((expRail["maxKey7Mv"] as Number).toInt(), actual.maxKey7Mv)
+
+            @Suppress("UNCHECKED_CAST")
+            val expLevels = expRail["levels"] as List<Map<String, Any?>>
+            assertEquals(expLevels.size, actual.levels.size)
+            expLevels.forEachIndexed { lIdx, expLevel ->
+                val lvl = actual.levels[lIdx]
+                assertEquals((expLevel["index"] as Number).toInt(), lvl.index)
+                assertEquals((expLevel["cornerId"] as Number).toInt(), lvl.cornerId)
+                assertEquals((expLevel["vlvl"] as Number).toInt(), lvl.vlvl)
+                assertEquals((expLevel["stockHiMv"] as Number).toInt(), lvl.stockHiMv)
+                assertEquals((expLevel["stockLoMv"] as Number).toInt(), lvl.stockLoMv)
+                assertEquals((expLevel["key7HiMv"] as Number).toInt(), lvl.key7HiMv)
+                assertEquals((expLevel["key7LoMv"] as Number).toInt(), lvl.key7LoMv)
+                assertEquals((expLevel["sltMarginUv"] as Number).toInt(), lvl.sltMarginUv)
+                assertEquals((expLevel["deltaHiMv"] as Number).toInt(), lvl.deltaHiMv)
+            }
+        }
+    }
+
     private fun resolveFixturesDir(): File {
         val candidates = listOf(
             File("shared-fixtures"),

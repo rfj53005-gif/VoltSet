@@ -34,6 +34,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class VoltSetTab {
     SETS,
@@ -114,6 +116,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
 
     private var lastSuccessfulRefreshMs: Long? = null
     private var cpuStressJob: Job? = null
+    private val powerRecordsMutex = Mutex()
 
     init {
         val loaded = QptPowerParser.deserializeRecords(powerPrefs.getString(KEY_RECORDS, null))
@@ -218,19 +221,20 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    private suspend fun syncPowerRecordsOnRefresh(): Map<Int, SavedSetPowerRecord>? {
-        val shared = attempt { backend.readPowerRecords() }.getOrNull() ?: return null
-        if (shared.isNotEmpty()) {
-            persistPowerPrefs(shared)
-            return shared
+    private suspend fun syncPowerRecordsOnRefresh(): Map<Int, SavedSetPowerRecord>? =
+        powerRecordsMutex.withLock {
+            val shared = attempt { backend.readPowerRecords() }.getOrNull() ?: return@withLock null
+            if (shared.isNotEmpty()) {
+                persistPowerPrefs(shared)
+                return@withLock shared
+            }
+            val local = _state.value.savedPowerRecords
+            if (local.isNotEmpty()) {
+                attempt { backend.writePowerRecords(local) }
+                return@withLock local
+            }
+            emptyMap()
         }
-        val local = _state.value.savedPowerRecords
-        if (local.isNotEmpty()) {
-            attempt { backend.writePowerRecords(local) }
-            return local
-        }
-        return emptyMap()
-    }
 
     private suspend fun maybeAutoSaveBaseline(snap: DeviceSnapshot): DeviceSnapshot {
         if (!snap.canSaveStockBaseline || snap.baselineSource == BaselineSource.VOLTSET) {
@@ -445,7 +449,15 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     private fun persistPowerRecords(records: Map<Int, SavedSetPowerRecord>) {
         persistPowerPrefs(records)
         viewModelScope.launch {
-            attempt { backend.writePowerRecords(records) }
+            powerRecordsMutex.withLock {
+                val latest = _state.value.savedPowerRecords
+                persistPowerPrefs(latest)
+                attempt { backend.writePowerRecords(latest) }.onFailure { err ->
+                    _state.update {
+                        it.copy(snackbarMessage = err.message ?: "同步档位功耗记录到共享目录失败")
+                    }
+                }
+            }
         }
     }
 

@@ -1,0 +1,14 @@
+SLOT=_a
+SOC_MODEL=SM8850
+SOC_REV=2.0
+CDT_KEY7=1
+CPR_OK version=2 engine=v253 chip_ver=0x20000 cpr_rev=1 hash=552E44CBF4D549A99BA5B0C9F38B977A cpr_bin_entries=287 qfprom_regions=1 elapsed_us=35902
+RAIL id=0x104 name=VDDA func=1 aging=0 step_uv=4000 modes=2
+MODE id=0x104 idx=0 corner=14 vlvl=128 stock_hi=628 stock_lo=628 key7_hi=604 key7_lo=604 slt_uv=-25000
+MODE id=0x104 idx=1 corner=18 vlvl=256 stock_hi=668 stock_lo=668 key7_hi=656 key7_lo=656 slt_uv=-25000
+RAIL id=0x103 name=GFX func=4 aging=1 step_uv=4000 modes=2
+MODE id=0x103 idx=0 corner=3 vlvl=50 stock_hi=500 stock_lo=476 key7_hi=488 key7_lo=464 slt_uv=-10000
+MODE id=0x103 idx=1 corner=27 vlvl=452 stock_hi=1012 stock_lo=996 key7_hi=1000 key7_lo=984 slt_uv=-10000
+RAIL id=0x400 name=LPI_MX func=2 aging=0 step_uv=4000 modes=1
+MODE id=0x400 idx=0 corner=5 vlvl=64 stock_hi=752 stock_lo=752 key7_hi=752 key7_lo=752 slt_uv=0
+CPR_END elapsed_us=36530

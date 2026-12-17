@@ -24,6 +24,9 @@ jobs:
           sh -n ksu-module/uninstall.sh
           bash -n scripts/build-ksu-module.sh
 
+      - name: Run native CPR rails tool security tests
+        run: python3 native/cpr_rails/test_cpr_rails_tool.py
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:

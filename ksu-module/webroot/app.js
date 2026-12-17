@@ -169,12 +169,17 @@
       localStorage.setItem(LOCAL_STORAGE_KEY, csv);
     } catch (_) {}
     try {
-      const b64 = btoa(csv);
-      await ksuExec(
-        `mkdir -p /data/adb/voltset/persistent && printf '%s' '${b64}' | base64 -d > '${POWER_RECORDS_FILE}.tmp' && mv '${POWER_RECORDS_FILE}.tmp' '${POWER_RECORDS_FILE}'`,
-        5000
-      );
-    } catch (_) {}
+      const b64 = csv ? btoa(csv) : '';
+      await runBackendSmall(['write_power_records', b64], 10000);
+      return true;
+    } catch (err) {
+      const msg = err && err.message ? err.message : '同步档位功耗记录失败';
+      if (typeof console !== 'undefined' && typeof console.error === 'function') {
+        console.error('[VoltSet] persistSavedPowerRecords failed:', err);
+      }
+      showToast(`保存功耗记录失败：${msg}`);
+      return false;
+    }
   }
 
   async function saveBaselineForSnapshot(snap) {
@@ -505,8 +510,8 @@
     }
     const setId = rec.setId;
     const next = { ...state.savedPowerRecords, [setId]: rec };
-    await persistSavedPowerRecords(next);
-    showToast(`已记录 Set ${setId} CPU 均功耗：${rec.avgCpuTotalMw} mW`);
+    const synced = await persistSavedPowerRecords(next);
+    if (synced) showToast(`已记录 Set ${setId} CPU 均功耗：${rec.avgCpuTotalMw} mW`);
     render();
   }
 
@@ -1839,8 +1844,8 @@
     const qptClear = document.getElementById('qptClearRecordsBtn');
     if (qptClear)
       qptClear.onclick = async () => {
-        await persistSavedPowerRecords({});
-        showToast('已清空档位功耗对比记录');
+        const synced = await persistSavedPowerRecords({});
+        if (synced) showToast('已清空档位功耗对比记录');
         render();
       };
     document.querySelectorAll('.qpt-del-btn').forEach((btn) => {

@@ -742,3 +742,46 @@ test('parseCprRails parses SM8850 rails, deltas, and Key 7 hint parity', () => {
   assert.equal(C.describeCprRail(0x104, 'VDDA').code, 'EBI');
   assert.equal(C.parseCprRails(raw, false).key7Active, false);
 });
+
+test('parseCprRails matches shared golden contract fixture', () => {
+  const raw = fs.readFileSync(new URL('../../shared-fixtures/cpr-rails-golden.txt', import.meta.url), 'utf8');
+  const expected = JSON.parse(
+    fs.readFileSync(new URL('../../shared-fixtures/cpr-rails-expected.json', import.meta.url), 'utf8'),
+  );
+  const parsed = C.parseCprRails(raw);
+  assert.equal(parsed.slot, expected.slot);
+  assert.equal(parsed.socModel, expected.socModel);
+  assert.equal(parsed.socRev, expected.socRev);
+  assert.equal(parsed.engine, expected.engine);
+  assert.equal(parsed.cprRev, expected.cprRev);
+  assert.equal(parsed.cprHash, expected.cprHash);
+  assert.equal(parsed.cprBinEntries, expected.cprBinEntries);
+  assert.equal(parsed.qfpromRegions, expected.qfpromRegions);
+  assert.equal(parsed.elapsedUs, expected.elapsedUs);
+  assert.equal(parsed.key7Active, expected.key7Active);
+  assert.equal(parsed.affectedRailCount, expected.affectedRailCount);
+  assert.equal(C.parseCprRails(raw, false).key7Active, false);
+
+  assert.equal(parsed.rails.length, expected.rails.length);
+  expected.rails.forEach((expRail, idx) => {
+    const actual = parsed.rails[idx];
+    assert.equal(actual.id, expRail.id);
+    assert.equal(actual.rawName, expRail.rawName);
+    assert.equal(C.describeCprRail(actual.id, actual.rawName).code, expRail.code);
+    assert.equal(actual.funcId, expRail.funcId);
+    assert.equal(actual.isClosedLoop, expRail.isClosedLoop);
+    assert.equal(actual.hasAgingSensor, expRail.hasAgingSensor);
+    assert.equal(actual.stepUv, expRail.stepUv);
+    assert.equal(actual.affectedLevels, expRail.affectedLevels);
+    assert.equal(actual.minDeltaMv, expRail.minDeltaMv);
+    assert.equal(actual.maxDeltaMv, expRail.maxDeltaMv);
+    assert.equal(actual.minStockMv, expRail.minStockMv);
+    assert.equal(actual.maxStockMv, expRail.maxStockMv);
+    assert.equal(actual.minKey7Mv, expRail.minKey7Mv);
+    assert.equal(actual.maxKey7Mv, expRail.maxKey7Mv);
+    assert.equal(actual.levels.length, expRail.levels.length);
+    expRail.levels.forEach((expLevel, lIdx) => {
+      assert.deepEqual(actual.levels[lIdx], expLevel);
+    });
+  });
+});

@@ -103,9 +103,7 @@ internal class GpuBaselineStore(private val file: File) {
         entry.put("tables", binsObj)
         root.put(key(snapshot.source.device, snapshot.source.dtbIndex), entry)
 
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(root.toString(2))
-        check(tmp.renameTo(file)) { "无法保存本机 GPU 基线" }
+        writeAtomically(root, "无法保存本机 GPU 基线")
         return reference
     }
 
@@ -113,7 +111,17 @@ internal class GpuBaselineStore(private val file: File) {
         if (!file.isFile) return
         val root = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return
         if (root.remove(key(device, dtbIndex)) != null) {
-            file.writeText(root.toString(2))
+            writeAtomically(root, "无法清理本机 GPU 基线")
+        }
+    }
+
+    private fun writeAtomically(root: JSONObject, errorMessage: String) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        try {
+            tmp.writeText(root.toString(2))
+            check(tmp.renameTo(file)) { errorMessage }
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 
