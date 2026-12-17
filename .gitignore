@@ -11,3 +11,4 @@ local.properties
 *.jks
 *.keystore
 .mcp-trash/
+native/rust/target/
