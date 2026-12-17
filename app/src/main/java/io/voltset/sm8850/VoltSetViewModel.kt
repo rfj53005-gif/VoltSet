@@ -1,12 +1,10 @@
 package io.voltset.sm8850
 
 import android.app.Application
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
-import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.voltset.sm8850.core.AutoRestoreSnapshot
@@ -16,17 +14,15 @@ import io.voltset.sm8850.core.CompatibilityChecker
 import io.voltset.sm8850.core.CprRailOverview
 import io.voltset.sm8850.core.CpuCoreStatus
 import io.voltset.sm8850.core.DeviceSnapshot
+import io.voltset.sm8850.core.DeviceSnapshotAssembler
 import io.voltset.sm8850.core.LiveRailVoltages
 import io.voltset.sm8850.core.QptInstantPower
 import io.voltset.sm8850.core.QptPowerParser
 import io.voltset.sm8850.core.QptSessionStats
-import io.voltset.sm8850.core.QptSessionTracker
 import io.voltset.sm8850.core.SavedSetPowerRecord
 import io.voltset.sm8850.core.ScmiPlanParser
-import io.voltset.sm8850.core.VoltageSetEstimator
 import io.voltset.sm8850.core.VoltageSetProfile
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,8 +30,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 enum class VoltSetTab {
     SETS,
@@ -109,17 +103,15 @@ internal data class VoltSetUiState(
 
 internal class VoltSetViewModel(application: Application) : AndroidViewModel(application) {
     private val backend = RootBackend(application.applicationContext)
-    private val cpuStress = CpuStress(application.applicationContext)
-    private val powerPrefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val powerRecords = PowerRecordRepository(application.applicationContext, backend)
+    private val stressController = CpuStressController(application.applicationContext)
     private val _state = MutableStateFlow(VoltSetUiState())
     val state: StateFlow<VoltSetUiState> = _state.asStateFlow()
 
     private var lastSuccessfulRefreshMs: Long? = null
-    private var cpuStressJob: Job? = null
-    private val powerRecordsMutex = Mutex()
 
     init {
-        val loaded = QptPowerParser.deserializeRecords(powerPrefs.getString(KEY_RECORDS, null))
+        val loaded = powerRecords.loadLocal()
         if (loaded.isNotEmpty()) {
             _state.update { it.copy(savedPowerRecords = loaded) }
         }
@@ -176,7 +168,9 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                     maybeAutoSaveBaseline(backend.readStatus())
                 }
                 coroutineScope {
-                    val sharedPowerDeferred = async { syncPowerRecordsOnRefresh() }
+                    val sharedPowerDeferred = async {
+                        powerRecords.syncOnRefresh { _state.value.savedPowerRecords }
+                    }
                     val autoRestoreDeferred = async { attempt { backend.readAutoRestore() }.getOrNull() }
                     val cprDeferred = async {
                         if (reused && existingCprRails != null) {
@@ -221,21 +215,6 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    private suspend fun syncPowerRecordsOnRefresh(): Map<Int, SavedSetPowerRecord>? =
-        powerRecordsMutex.withLock {
-            val shared = attempt { backend.readPowerRecords() }.getOrNull() ?: return@withLock null
-            if (shared.isNotEmpty()) {
-                persistPowerPrefs(shared)
-                return@withLock shared
-            }
-            val local = _state.value.savedPowerRecords
-            if (local.isNotEmpty()) {
-                attempt { backend.writePowerRecords(local) }
-                return@withLock local
-            }
-            emptyMap()
-        }
-
     private suspend fun maybeAutoSaveBaseline(snap: DeviceSnapshot): DeviceSnapshot {
         if (!snap.canSaveStockBaseline || snap.baselineSource == BaselineSource.VOLTSET) {
             return snap
@@ -246,35 +225,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     private suspend fun saveBaseline(snap: DeviceSnapshot): DeviceSnapshot {
         val csv = backend.saveBaseline(snap.bootId)
         val points = ScmiPlanParser.parseCsv(csv, snap.isSm8850, snap.qualityReport?.coefficients.orEmpty())
-        check(points.any { it.domain == 0 } && points.any { it.domain == 1 }) { "原厂基线缺少完整的 CPU 集群数据" }
-        val estimates = VoltageSetEstimator.estimateAll(snap.pdpCdb?.sets.orEmpty(), points, snap.pdpHardwareLimits)
-        val scmiHints = listOfNotNull(
-            snap.bootSet.previousTargetIndex,
-            snap.bootSet.firstSdamIndex?.let { if (it == 0) 1 else it.takeIf { idx -> idx in 1..7 } },
-        ).distinct()
-        val scmiInference = VoltageSetEstimator.inferRunningSetDetailed(
-            sets = snap.pdpCdb?.sets.orEmpty(),
-            scmiPoints = snap.scmiPoints,
-            baselinePoints = points,
-            setEstimates = estimates,
-            cdtStatus = snap.cdtStatus,
-            preferredHintSetIds = scmiHints,
-        )
-        val updatedBootSet = snap.bootSet.copy(
-            scmiInferredIndex = scmiInference.setId,
-            scmiInferenceSummary = scmiInference.summary,
-            scmiAmbiguousAcrossDriftModels = scmiInference.ambiguousAcrossDriftModels,
-            scmiUsedHint = scmiInference.usedHint,
-        )
-        val activeSet = updatedBootSet.runningIndex?.let { id -> snap.pdpCdb?.sets?.firstOrNull { it.setId == id } }
-        val updated = snap.copy(
-            bootSet = updatedBootSet,
-            baselineSource = BaselineSource.VOLTSET,
-            baselinePoints = points,
-            voltageDiffRows = ScmiPlanParser.diff(snap.scmiPoints, points, activeSet),
-            setEstimates = estimates,
-        )
-        return updated.copy(compatibility = CompatibilityChecker.evaluateSnapshot(updated))
+        return DeviceSnapshotAssembler.withUpdatedBaseline(snap, points)
     }
 
     fun selectTab(tab: VoltSetTab) {
@@ -339,70 +290,23 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
 
     fun startCpuStress(mode: CpuStressMode, seconds: Int) {
         val current = _state.value
-        if (current.busy || cpuStressJob?.isActive == true) return
+        if (current.busy || stressController.isRunning) return
         val canMonitor = current.snapshot?.systemProbe?.qptRails?.isNotEmpty() == true ||
             current.snapshot?.isSm8850 == true
         val autoStartQpt = canMonitor && !LiveTelemetryHub.state.value.inAppActive
-        if (autoStartQpt) {
-            startQptMonitorInternal()
-        }
-        val stressTracker = QptSessionTracker(maxSamples = 0)
-        LiveTelemetryHub.attachStressTracker(stressTracker)
-        _state.update {
-            it.copy(
-                cpuStressRunning = true,
-                cpuStressStats = null,
-                cpuStressMessage = null,
-                cpuStressAvgPowerMw = null,
-                cpuStressAvgCpu0Mhz = null,
-                cpuStressAvgCpu1Mhz = null,
-            )
-        }
-        cpuStressJob = viewModelScope.launch {
-            try {
-                val stats = cpuStress.run(mode, seconds) { progress ->
-                    val window = LiveTelemetryHub.snapshotStressTracker(stressTracker)
-                    _state.update {
-                        it.copy(
-                            cpuStressStats = progress,
-                            cpuStressAvgPowerMw = window?.avgCpuTotalMw ?: it.cpuStressAvgPowerMw,
-                            cpuStressAvgCpu0Mhz = window?.avgCpu0Mhz?.takeIf { m -> m > 0 } ?: it.cpuStressAvgCpu0Mhz,
-                            cpuStressAvgCpu1Mhz = window?.avgCpu1Mhz?.takeIf { m -> m > 0 } ?: it.cpuStressAvgCpu1Mhz,
-                        )
-                    }
-                }
-                val window = LiveTelemetryHub.snapshotStressTracker(stressTracker)
-                val msg = if (stats.stoppedForThermal) {
-                    "设备热状态过高，已自动停止 CPU 压测"
-                } else {
-                    "CPU 压测完成：${stats.verifiedBlocks} 次校验全部通过"
-                }
-                _state.update {
-                    it.copy(
-                        cpuStressStats = stats,
-                        cpuStressMessage = msg,
-                        cpuStressAvgPowerMw = window?.avgCpuTotalMw ?: it.cpuStressAvgPowerMw,
-                        cpuStressAvgCpu0Mhz = window?.avgCpu0Mhz?.takeIf { m -> m > 0 } ?: it.cpuStressAvgCpu0Mhz,
-                        cpuStressAvgCpu1Mhz = window?.avgCpu1Mhz?.takeIf { m -> m > 0 } ?: it.cpuStressAvgCpu1Mhz,
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                _state.update { it.copy(cpuStressMessage = "CPU 压测已停止") }
-                throw cancelled
-            } catch (err: Exception) {
-                _state.update { it.copy(cpuStressMessage = err.message ?: "CPU 压测失败") }
-            } finally {
-                LiveTelemetryHub.detachStressTracker(stressTracker)
-                _state.update { it.copy(cpuStressRunning = false) }
-                if (autoStartQpt) {
-                    stopQptMonitor()
-                }
-            }
-        }
+        stressController.start(
+            scope = viewModelScope,
+            mode = mode,
+            seconds = seconds,
+            autoStartQpt = autoStartQpt,
+            onStartQpt = ::startQptMonitorInternal,
+            onStopQpt = ::stopQptMonitor,
+            onUpdateState = { transform -> _state.update(transform) },
+        )
     }
 
     fun stopCpuStress() {
-        cpuStressJob?.cancel()
+        stressController.stop()
     }
 
     fun saveCurrentSetPowerRecord() {
@@ -441,21 +345,12 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    private fun persistPowerPrefs(records: Map<Int, SavedSetPowerRecord>) {
-        val serialized = QptPowerParser.serializeRecords(records)
-        powerPrefs.edit { putString(KEY_RECORDS, serialized) }
-    }
-
     private fun persistPowerRecords(records: Map<Int, SavedSetPowerRecord>) {
-        persistPowerPrefs(records)
+        powerRecords.saveLocal(records)
         viewModelScope.launch {
-            powerRecordsMutex.withLock {
-                val latest = _state.value.savedPowerRecords
-                persistPowerPrefs(latest)
-                attempt { backend.writePowerRecords(latest) }.onFailure { err ->
-                    _state.update {
-                        it.copy(snackbarMessage = err.message ?: "同步档位功耗记录到共享目录失败")
-                    }
+            powerRecords.persistShared { _state.value.savedPowerRecords }.onFailure { err ->
+                _state.update {
+                    it.copy(snackbarMessage = err.message ?: "同步档位功耗记录到共享目录失败")
                 }
             }
         }
@@ -693,10 +588,5 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         throw cancelled
     } catch (error: Exception) {
         Result.failure(error)
-    }
-
-    companion object {
-        private const val PREFS_NAME = "voltset_power_records"
-        private const val KEY_RECORDS = "records_v1"
     }
 }

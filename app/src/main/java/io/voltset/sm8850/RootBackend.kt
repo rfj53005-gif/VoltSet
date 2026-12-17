@@ -7,13 +7,11 @@ import io.voltset.sm8850.core.AutoRestoreConfig
 import io.voltset.sm8850.core.AutoRestoreParser
 import io.voltset.sm8850.core.AutoRestoreSnapshot
 import io.voltset.sm8850.core.BaselineSource
-import io.voltset.sm8850.core.BootSetStatus
 import io.voltset.sm8850.core.CdtInspector
-import io.voltset.sm8850.core.CompatibilityChecker
-import io.voltset.sm8850.core.CompatibilityInput
 import io.voltset.sm8850.core.CprRailOverview
 import io.voltset.sm8850.core.CprRailParser
 import io.voltset.sm8850.core.DeviceSnapshot
+import io.voltset.sm8850.core.DeviceSnapshotAssembler
 import io.voltset.sm8850.core.OverrideWriteResult
 import io.voltset.sm8850.core.PdpCdbData
 import io.voltset.sm8850.core.PdpCdbParser
@@ -26,7 +24,6 @@ import io.voltset.sm8850.core.ScmiDataSource
 import io.voltset.sm8850.core.ScmiPlanParser
 import io.voltset.sm8850.core.ScmiQualityReport
 import io.voltset.sm8850.core.SystemProbeParser
-import io.voltset.sm8850.core.VoltageSetEstimator
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -417,72 +414,13 @@ internal class RootBackend(private val context: Context) {
             pdpFwError = "未找到 pdp 分区"
         }
 
-        val setEstimates = VoltageSetEstimator.estimateAll(
-            sets = pdpCdb?.sets.orEmpty(),
-            baselinePoints = baselinePoints,
-            limits = pdpHardwareLimits,
-        )
-        val scmiHints = listOfNotNull(
-            prevTargetIdx,
-            firstSdamIdx?.let { if (it == 0) 1 else it.takeIf { idx -> idx in 1..7 } },
-        ).distinct()
-        val scmiInference = VoltageSetEstimator.inferRunningSetDetailed(
-            sets = pdpCdb?.sets.orEmpty(),
-            scmiPoints = scmiPoints,
-            baselinePoints = baselinePoints,
-            setEstimates = setEstimates,
-            cdtStatus = cdtStatus,
-            preferredHintSetIds = scmiHints,
-        )
-        val bootSet = BootSetStatus(
-            firstSdamIndex = firstSdamIdx,
-            previousTargetIndex = prevTargetIdx,
-            stagedThisBootIndex = stagedThisBootIdx,
-            firmwareIndex = firmwareOverrideIdx,
-            scmiInferredIndex = scmiInference.setId,
-            scmiInferenceSummary = scmiInference.summary,
-            scmiAmbiguousAcrossDriftModels = scmiInference.ambiguousAcrossDriftModels,
-            scmiUsedHint = scmiInference.usedHint,
-        )
-        val activeSet = bootSet.runningIndex?.let { id -> pdpCdb?.sets?.firstOrNull { it.setId == id } }
-        val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)
         val systemProbe = SystemProbeParser.parse(
             probeBlock = reply.blocks["PROBE"],
             adjDirPath = adjDirPath,
             regmapNode = regmapNode,
         )
 
-        val compatibility = CompatibilityChecker.evaluate(
-            CompatibilityInput(
-                socModel = socModel,
-                isSm8850 = isSm8850,
-                pageSizeBytes = pageSizeBytes,
-                debugfsPath = debugfsPath,
-                debugfsPrivateNs = debugfsPrivateNs,
-                adjBackend = adjBackend,
-                adjAvailable = adjAvailable,
-                adjSetNodePresent = adjSetNodePresent,
-                adjError = adjError,
-                sdamCpussIndex = sdamCpussIndex,
-                sdamGlobalIndex = sdamGlobalIndex,
-                reg7151Hex = reg7151Hex,
-                pdpCdbPath = pdpCdbPath,
-                pdpCdb = pdpCdb,
-                pdpCdbError = pdpCdbError,
-                pdpFwPath = pdpFwPath,
-                pdpHardwareLimits = pdpHardwareLimits,
-                pdpFwError = pdpFwError,
-                cdtStatus = cdtStatus,
-                scmiModuleAsset = scmiModuleAsset,
-                scmiSource = scmiSource,
-                scmiError = scmiError,
-                scmiPoints = scmiPoints,
-                adjDirPath = adjDirPath,
-                regmapNode = regmapNode,
-            ),
-        )
-
-        return DeviceSnapshot(
+        return DeviceSnapshotAssembler.buildSnapshot(
             bootId = bootId,
             socModel = socModel,
             deviceModel = deviceModel,
@@ -497,7 +435,10 @@ internal class RootBackend(private val context: Context) {
             adjAvailable = adjAvailable,
             adjSetNodePresent = adjSetNodePresent,
             adjError = adjError,
-            bootSet = bootSet,
+            firstSdamIndex = firstSdamIdx,
+            previousTargetIndex = prevTargetIdx,
+            stagedThisBootIndex = stagedThisBootIdx,
+            firmwareOverrideIndex = firmwareOverrideIdx,
             sdamCpussIndex = sdamCpussIndex,
             sdamGlobalIndex = sdamGlobalIndex,
             reg7151Hex = reg7151Hex,
@@ -517,10 +458,9 @@ internal class RootBackend(private val context: Context) {
             qualityReport = qualityReport,
             baselineSource = baselineSource,
             baselinePoints = baselinePoints,
-            voltageDiffRows = diffRows,
-            setEstimates = setEstimates,
             systemProbe = systemProbe,
-            compatibility = compatibility,
+            adjDirPath = adjDirPath,
+            regmapNode = regmapNode,
         )
     }
 

@@ -2263,32 +2263,17 @@
       pdpFwError = '未找到 pdp 分区';
     }
 
-    const setEstimates = estimateAllSets(pdpCdb ? pdpCdb.sets : [], baselinePoints, pdpHardwareLimits);
-    const firstSdamHint = firstSdamIndex === 0 ? 1 : firstSdamIndex >= 1 && firstSdamIndex <= 7 ? firstSdamIndex : null;
-    const scmiHints = Array.from(new Set([previousTargetIndex, firstSdamHint].filter((x) => x !== null)));
-    const scmiInference = inferRunningSetDetailed(
-      pdpCdb ? pdpCdb.sets : [],
+    const { setEstimates, bootSet, voltageDiffRows } = computeSnapshotDerived({
+      sets: pdpCdb ? pdpCdb.sets : [],
+      pdpHardwareLimits,
       scmiPoints,
       baselinePoints,
-      setEstimates,
       cdtStatus,
-      scmiHints
-    );
-    const bootSet = computeBootSetStatus({
       firstSdamIndex,
       previousTargetIndex,
       stagedThisBootIndex,
       firmwareIndex,
-      scmiInferredIndex: scmiInference.setId,
-      scmiInferenceSummary: scmiInference.summary,
-      scmiAmbiguousAcrossDriftModels: Boolean(scmiInference.ambiguousAcrossDriftModels),
-      scmiUsedHint: Boolean(scmiInference.usedHint),
     });
-    const activeBootSet =
-      bootSet.runningIndex !== null && pdpCdb
-        ? pdpCdb.sets.find((s) => s.setId === bootSet.runningIndex) || null
-        : null;
-    const voltageDiffRows = diffScmi(scmiPoints, baselinePoints, activeBootSet);
     const systemProbe = parseSystemProbe(reply.blocks.PROBE, adjDirPath, regmapNode);
 
     const compatibility = evaluateCompatibility({
@@ -2362,6 +2347,82 @@
     };
 
     return enrichSnapshotHelpers(snapshot);
+  }
+
+  function computeSnapshotDerived({
+    sets,
+    pdpHardwareLimits,
+    scmiPoints,
+    baselinePoints,
+    cdtStatus,
+    firstSdamIndex,
+    previousTargetIndex,
+    stagedThisBootIndex,
+    firmwareIndex,
+  }) {
+    const safeSets = Array.isArray(sets) ? sets : [];
+    const setEstimates = estimateAllSets(safeSets, baselinePoints, pdpHardwareLimits);
+    const firstSdamHint = firstSdamIndex === 0 ? 1 : firstSdamIndex >= 1 && firstSdamIndex <= 7 ? firstSdamIndex : null;
+    const scmiHints = Array.from(
+      new Set([previousTargetIndex, firstSdamHint].filter((x) => x !== null && x !== undefined))
+    );
+    const scmiInference = inferRunningSetDetailed(
+      safeSets,
+      scmiPoints,
+      baselinePoints,
+      setEstimates,
+      cdtStatus,
+      scmiHints
+    );
+    const bootSet = computeBootSetStatus({
+      firstSdamIndex,
+      previousTargetIndex,
+      stagedThisBootIndex,
+      firmwareIndex,
+      scmiInferredIndex: scmiInference.setId,
+      scmiInferenceSummary: scmiInference.summary,
+      scmiAmbiguousAcrossDriftModels: Boolean(scmiInference.ambiguousAcrossDriftModels),
+      scmiUsedHint: Boolean(scmiInference.usedHint),
+    });
+    const activeBootSet =
+      bootSet.runningIndex !== null
+        ? safeSets.find((s) => s.setId === bootSet.runningIndex) || null
+        : null;
+    const voltageDiffRows = diffScmi(scmiPoints, baselinePoints, activeBootSet);
+    return { setEstimates, bootSet, voltageDiffRows };
+  }
+
+  function applyBaselineToSnapshot(snap, csv, baselineSource = 'VOLTSET') {
+    const coeff = snap.qualityReport ? snap.qualityReport.coefficients : {};
+    const points = parseScmiCsv(csv, snap.isSm8850, coeff);
+    if (!points.some((p) => p.domain === 0) || !points.some((p) => p.domain === 1)) {
+      throw new Error('原厂基线缺少完整的 CPU 集群数据');
+    }
+    const { setEstimates, bootSet, voltageDiffRows } = computeSnapshotDerived({
+      sets: snap.pdpCdb ? snap.pdpCdb.sets : [],
+      pdpHardwareLimits: snap.pdpHardwareLimits,
+      scmiPoints: snap.scmiPoints,
+      baselinePoints: points,
+      cdtStatus: snap.cdtStatus,
+      firstSdamIndex: snap.bootSet.firstSdamIndex,
+      previousTargetIndex: snap.bootSet.previousTargetIndex,
+      stagedThisBootIndex: snap.bootSet.stagedThisBootIndex,
+      firmwareIndex: snap.bootSet.firmwareIndex,
+    });
+    const updated = {
+      ...snap,
+      bootSet,
+      baselineSource,
+      baselinePoints: points,
+      voltageDiffRows,
+      setEstimates,
+    };
+    updated.compatibility = evaluateCompatibility({
+      ...updated,
+      adjDirPath: snap.systemProbe ? snap.systemProbe.adjDirPath : null,
+      regmapNode: snap.systemProbe ? snap.systemProbe.regmapNode : null,
+    });
+    return enrichSnapshotHelpers(updated);
   }
 
   function enrichSnapshotHelpers(snapshot) {
@@ -2665,6 +2726,7 @@
     evaluateCompatibility,
     formatTextReport,
     buildDeviceSnapshot,
+    applyBaselineToSnapshot,
     enrichSnapshotHelpers,
     parseCprRails,
     describeCprRail,

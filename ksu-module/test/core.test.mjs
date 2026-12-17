@@ -785,3 +785,41 @@ test('parseCprRails matches shared golden contract fixture', () => {
     });
   });
 });
+
+test('applyBaselineToSnapshot recomputes estimates, SCMI inference, diff rows, and rejects incomplete clusters', async () => {
+  const fixturesDir = new URL('../../shared-fixtures/', import.meta.url);
+  const rawStatus = fs.readFileSync(new URL('status-golden.txt', fixturesDir), 'utf8');
+  const parsedOut = C.parseBackendOutput(rawStatus);
+  const baselineCsv = parsedOut.blocks.BASELINE;
+  assert.ok(baselineCsv, 'status-golden.txt must contain BASELINE block');
+
+  const golden = await C.buildDeviceSnapshot(rawStatus);
+  const withoutBaseline = C.enrichSnapshotHelpers({
+    ...golden,
+    baselineSource: 'NONE',
+    baselinePoints: null,
+    setEstimates: {},
+    voltageDiffRows: [],
+    bootSet: C.computeBootSetStatus({
+      firstSdamIndex: golden.bootSet.firstSdamIndex,
+      previousTargetIndex: golden.bootSet.previousTargetIndex,
+      stagedThisBootIndex: golden.bootSet.stagedThisBootIndex,
+      firmwareIndex: golden.bootSet.firmwareIndex,
+    }),
+  });
+
+  const recomputed = C.applyBaselineToSnapshot(withoutBaseline, baselineCsv);
+  assert.equal(recomputed.baselineSource, 'VOLTSET');
+  assert.equal(recomputed.bootSet.scmiInferredIndex, golden.bootSet.scmiInferredIndex);
+  assert.equal(recomputed.bootSet.scmiAmbiguousAcrossDriftModels, golden.bootSet.scmiAmbiguousAcrossDriftModels);
+  assert.equal(recomputed.bootCpussIndex, golden.bootCpussIndex);
+  assert.deepEqual(recomputed.setEstimates, golden.setEstimates);
+  assert.deepEqual(recomputed.voltageDiffRows, golden.voltageDiffRows);
+  assert.deepEqual(recomputed.compatibility, golden.compatibility);
+
+  const onlyDomain0Csv = baselineCsv
+    .split(/\r?\n/)
+    .filter((line) => !line.startsWith('1,'))
+    .join('\n');
+  assert.throws(() => C.applyBaselineToSnapshot(withoutBaseline, onlyDomain0Csv), /原厂基线缺少完整的 CPU 集群数据/);
+});

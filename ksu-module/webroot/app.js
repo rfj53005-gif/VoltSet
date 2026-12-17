@@ -187,53 +187,7 @@
     const parsed = C.parseBackendOutput(out);
     const csv = parsed.blocks.BASELINE;
     if (!csv) throw new Error('未能取回已保存的原厂基线内容');
-    const coeff = snap.qualityReport ? snap.qualityReport.coefficients : {};
-    const points = C.parseScmiCsv(csv, snap.isSm8850, coeff);
-    if (!points.some((p) => p.domain === 0) || !points.some((p) => p.domain === 1)) {
-      throw new Error('原厂基线缺少完整的 CPU 集群数据');
-    }
-    const estimates = C.estimateAllSets(snap.pdpCdb ? snap.pdpCdb.sets : [], points, snap.pdpHardwareLimits);
-    const firstSdamHint =
-      snap.bootSet.firstSdamIndex === 0
-        ? 1
-        : snap.bootSet.firstSdamIndex >= 1 && snap.bootSet.firstSdamIndex <= 7
-        ? snap.bootSet.firstSdamIndex
-        : null;
-    const scmiHints = Array.from(
-      new Set([snap.bootSet.previousTargetIndex, firstSdamHint].filter((x) => x !== null && x !== undefined))
-    );
-    const scmiInference = C.inferRunningSetDetailed(
-      snap.pdpCdb ? snap.pdpCdb.sets : [],
-      snap.scmiPoints,
-      points,
-      estimates,
-      snap.cdtStatus,
-      scmiHints
-    );
-    const updatedBootSet = C.computeBootSetStatus({
-      firstSdamIndex: snap.bootSet.firstSdamIndex,
-      previousTargetIndex: snap.bootSet.previousTargetIndex,
-      stagedThisBootIndex: snap.bootSet.stagedThisBootIndex,
-      firmwareIndex: snap.bootSet.firmwareIndex,
-      scmiInferredIndex: scmiInference.setId,
-      scmiInferenceSummary: scmiInference.summary,
-      scmiAmbiguousAcrossDriftModels: Boolean(scmiInference.ambiguousAcrossDriftModels),
-      scmiUsedHint: Boolean(scmiInference.usedHint),
-    });
-    const activeSet =
-      updatedBootSet.runningIndex !== null && snap.pdpCdb
-        ? snap.pdpCdb.sets.find((s) => s.setId === updatedBootSet.runningIndex) || null
-        : null;
-    const updated = {
-      ...snap,
-      bootSet: updatedBootSet,
-      baselineSource: 'VOLTSET',
-      baselinePoints: points,
-      voltageDiffRows: C.diffScmi(snap.scmiPoints, points, activeSet),
-      setEstimates: estimates,
-    };
-    updated.compatibility = C.evaluateCompatibility(updated);
-    return C.enrichSnapshotHelpers(updated);
+    return C.applyBaselineToSnapshot(snap, csv);
   }
 
   async function loadAutoRestoreState() {
