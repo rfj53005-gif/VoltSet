@@ -13,6 +13,7 @@ import io.voltset.sm8850.core.AutoRestoreSnapshot
 import io.voltset.sm8850.core.BaselineSource
 import io.voltset.sm8850.core.ClusterSetSummary
 import io.voltset.sm8850.core.CompatibilityChecker
+import io.voltset.sm8850.core.CprRailOverview
 import io.voltset.sm8850.core.CpuCoreStatus
 import io.voltset.sm8850.core.DeviceSnapshot
 import io.voltset.sm8850.core.LiveRailVoltages
@@ -26,6 +27,8 @@ import io.voltset.sm8850.core.VoltageSetEstimator
 import io.voltset.sm8850.core.VoltageSetProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -64,6 +67,8 @@ internal data class VoltSetUiState(
     val qptError: String? = null,
     val savedPowerRecords: Map<Int, SavedSetPowerRecord> = emptyMap(),
     val autoRestore: AutoRestoreSnapshot? = null,
+    val cprRails: CprRailOverview? = null,
+    val cprRailsError: String? = null,
     val cpuStressRunning: Boolean = false,
     val cpuStressStats: CpuStressStats? = null,
     val cpuStressMessage: String? = null,
@@ -146,34 +151,60 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
 
     fun refresh() = refresh(reuse = null)
 
+    private data class RefreshBundle(
+        val snapshot: DeviceSnapshot,
+        val sharedPower: Map<Int, SavedSetPowerRecord>?,
+        val autoRestore: AutoRestoreSnapshot?,
+        val cprRailsResult: Result<CprRailOverview>,
+    )
+
     private fun refresh(reuse: DeviceSnapshot?) {
         if (_state.value.busy) return
+        val existingCprRails = _state.value.cprRails
         _state.update {
             it.copy(loading = true, error = null, pendingConfirmSet = null, showRebootConfirm = false)
         }
         viewModelScope.launch {
             attempt {
-                val snap = if (reuse != null && backend.hasSameReadback(reuse)) {
+                val reused = reuse != null && backend.hasSameReadback(reuse)
+                val snap = if (reused) {
                     reuse
                 } else {
                     maybeAutoSaveBaseline(backend.readStatus())
                 }
-                val sharedPower = syncPowerRecordsOnRefresh()
-                val autoRestore = attempt { backend.readAutoRestore() }.getOrNull()
-                if (autoRestore != null) {
-                    AutoRestoreReceiver.setLocalEnabled(getApplication(), autoRestore.config.enabled)
+                coroutineScope {
+                    val sharedPowerDeferred = async { syncPowerRecordsOnRefresh() }
+                    val autoRestoreDeferred = async { attempt { backend.readAutoRestore() }.getOrNull() }
+                    val cprDeferred = async {
+                        if (reused && existingCprRails != null) {
+                            Result.success(existingCprRails)
+                        } else {
+                            attempt { backend.readCprRails(snap.cdtStatus.key7Enabled) }
+                        }
+                    }
+                    val autoRestore = autoRestoreDeferred.await()
+                    if (autoRestore != null) {
+                        AutoRestoreReceiver.setLocalEnabled(getApplication(), autoRestore.config.enabled)
+                    }
+                    RefreshBundle(
+                        snapshot = snap,
+                        sharedPower = sharedPowerDeferred.await(),
+                        autoRestore = autoRestore,
+                        cprRailsResult = cprDeferred.await(),
+                    )
                 }
-                Triple(snap, sharedPower, autoRestore)
-            }.onSuccess { (snap, sharedPower, autoRestore) ->
+            }.onSuccess { bundle ->
                 lastSuccessfulRefreshMs = SystemClock.elapsedRealtime()
-                LiveTelemetryHub.scmiRows = snap.voltageDiffRows
+                LiveTelemetryHub.scmiRows = bundle.snapshot.voltageDiffRows
                 _state.update { current ->
                     current.copy(
                         loading = false,
                         error = null,
-                        snapshot = snap,
-                        savedPowerRecords = sharedPower ?: current.savedPowerRecords,
-                        autoRestore = autoRestore ?: current.autoRestore,
+                        snapshot = bundle.snapshot,
+                        savedPowerRecords = bundle.sharedPower ?: current.savedPowerRecords,
+                        autoRestore = bundle.autoRestore ?: current.autoRestore,
+                        cprRails = bundle.cprRailsResult.getOrNull(),
+                        cprRailsError = bundle.cprRailsResult.exceptionOrNull()?.message,
                     )
                 }
             }.onFailure { err ->
@@ -245,6 +276,8 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     fun selectTab(tab: VoltSetTab) {
         if (tab != VoltSetTab.VOLTAGE) {
             stopCpuStress()
+        }
+        if (tab != VoltSetTab.VOLTAGE && tab != VoltSetTab.GPU) {
             stopQptMonitor()
         }
         _state.update { it.copy(selectedTab = tab) }
@@ -584,7 +617,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                 app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: "未知"
             }.getOrDefault("未知")
             attempt {
-                DiagnosticExporter.exportZip(app, snap, current.autoRestore, appVersion, uri)
+                DiagnosticExporter.exportZip(app, snap, current.autoRestore, current.cprRails, appVersion, uri)
             }.onSuccess {
                 _state.update { it.copy(busyAction = null, snackbarMessage = "已导出诊断压缩包") }
             }.onFailure { err ->

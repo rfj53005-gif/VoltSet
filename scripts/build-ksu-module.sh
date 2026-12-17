@@ -32,12 +32,13 @@ cp "$KSU_SRC/webroot/core.js" "$STAGE/webroot/"
 cp "$ROOT_DIR/app/src/main/assets/backend/voltset.sh" "$STAGE/backend/voltset.sh"
 cp "$ROOT_DIR/native/vsetns/prebuilt/arm64-v8a/vsetns" "$STAGE/backend/bin/vsetns"
 cp "$ROOT_DIR/native/qpt/prebuilt/arm64-v8a/vsetqpt" "$STAGE/backend/bin/vsetqpt"
+cp "$ROOT_DIR/native/cpr_rails/prebuilt/arm64-v8a/vsetcpr" "$STAGE/backend/bin/vsetcpr"
 cp "$ROOT_DIR/kernel/prebuilt/sm8750/qcom-scmi-ro.ko" "$STAGE/backend/modules/sm8750/qcom-scmi-ro.ko"
 cp "$ROOT_DIR/kernel/prebuilt/sm8850/android16-5-4k/qcom-scmi-ro.ko" "$STAGE/backend/modules/sm8850/android16-5-4k/qcom-scmi-ro.ko"
 cp "$ROOT_DIR/kernel/prebuilt/sm8850/android16-6-4k/qcom-scmi-ro.ko" "$STAGE/backend/modules/sm8850/android16-6-4k/qcom-scmi-ro.ko"
 
 chmod 0755 "$STAGE/customize.sh" "$STAGE/action.sh" "$STAGE/boot-completed.sh" "$STAGE/service.sh" "$STAGE/uninstall.sh" \
-    "$STAGE/backend/voltset.sh" "$STAGE/backend/bin/vsetns" "$STAGE/backend/bin/vsetqpt"
+    "$STAGE/backend/voltset.sh" "$STAGE/backend/bin/vsetns" "$STAGE/backend/bin/vsetqpt" "$STAGE/backend/bin/vsetcpr"
 chmod 0644 "$STAGE/module.prop" "$STAGE/webroot/"* "$STAGE/backend/modules/"*/*.ko "$STAGE/backend/modules/"*/*/*.ko
 
 rm -f "$OUT_ZIP"

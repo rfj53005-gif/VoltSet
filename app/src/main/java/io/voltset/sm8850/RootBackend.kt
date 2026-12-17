@@ -11,6 +11,8 @@ import io.voltset.sm8850.core.BootSetStatus
 import io.voltset.sm8850.core.CdtInspector
 import io.voltset.sm8850.core.CompatibilityChecker
 import io.voltset.sm8850.core.CompatibilityInput
+import io.voltset.sm8850.core.CprRailOverview
+import io.voltset.sm8850.core.CprRailParser
 import io.voltset.sm8850.core.DeviceSnapshot
 import io.voltset.sm8850.core.OverrideWriteResult
 import io.voltset.sm8850.core.PdpCdbData
@@ -222,6 +224,11 @@ internal class RootBackend(private val context: Context) {
 
     suspend fun readGpuInfo(includeVoltageCorners: Boolean): String =
         execute(listOf("gpu_info", if (includeVoltageCorners) "1" else "0"), 16 * 1024)
+
+    suspend fun readCprRails(key7ActiveHint: Boolean? = null): CprRailOverview {
+        val output = execute(listOf("cpr_rails"), 256 * 1024, timeoutSeconds = 20L)
+        return CprRailParser.parse(output, key7ActiveHint)
+    }
 
     suspend fun readPowerRecords(): Map<Int, SavedSetPowerRecord> {
         val reply = BackendOutput(execute(listOf("read_power_records"), 64 * 1024))

@@ -52,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -65,6 +66,8 @@ import io.voltset.sm8850.GpuEditorState
 import io.voltset.sm8850.GpuEditorViewModel
 import io.voltset.sm8850.GpuExportResult
 import io.voltset.sm8850.GpuVoltageReference
+import io.voltset.sm8850.core.CprRailTable
+import io.voltset.sm8850.core.GfxAverageDeltaSummary
 import io.voltset.sm8850.core.GpuAuxTable
 import io.voltset.sm8850.core.GpuDraft
 import io.voltset.sm8850.core.GpuLevelValue
@@ -73,6 +76,11 @@ import io.voltset.sm8850.core.GpuTableId
 import io.voltset.sm8850.core.GpuVendorBoot
 import io.voltset.sm8850.core.GpuVoltageCorners
 import io.voltset.sm8850.core.GpuVoltageScore
+import io.voltset.sm8850.core.RailVoltage
+import io.voltset.sm8850.core.decomposeGfxVoltage
+import io.voltset.sm8850.core.findNearestGpuFreqIndex
+import io.voltset.sm8850.core.formatSignedInt
+import io.voltset.sm8850.core.summarizeGfxAverageDelta
 import kotlin.math.roundToInt
 import java.math.BigDecimal
 import java.util.Locale
@@ -90,6 +98,10 @@ internal fun GpuEditorScreen(
     onSaveImage: (String) -> Unit,
     onSaveStockBackup: (String) -> Unit,
     modifier: Modifier = Modifier,
+    liveGfxVoltage: RailVoltage? = null,
+    liveGpuFreqHz: Long = 0L,
+    qptMonitoring: Boolean = false,
+    onToggleQptMonitor: (() -> Unit)? = null,
 ) {
     val snapshot = state.snapshot
     if (snapshot == null) {
@@ -116,6 +128,9 @@ internal fun GpuEditorScreen(
     }
     val stockLevels = reference?.levelsForTable(bin)?.takeIf { it.isNotEmpty() }
     val voltageCorners = snapshot.voltageCorners
+    val gfxRail = snapshot.gfxVoltageRail
+    val key7Active = snapshot.cdtKey7Active
+    val resolvedCorners = voltageCorners ?: reference?.corners
     val sourceRows = image.rows(GpuDraft(), bin.index)
     val rows = image.rows(state.draft, bin.index)
     val sourceScore = remember(sourceRows, reference, stockLevels, voltageCorners) {
@@ -184,14 +199,24 @@ internal fun GpuEditorScreen(
                                 })
                             }
                         }
-                        Text("${rows.count { it.value.frequencyHz > 0 }} 个频点 · 芯片分档 ${bin.speedBin ?: "默认"}",
-                            style = MaterialTheme.typography.bodySmall)
                         val acd = when (snapshot.runtimeAcd) {
                             true -> "开启"
                             false -> "关闭"
-                            null -> "驱动未报告"
+                            null -> "未报告"
                         }
-                        Text("运行 ACD · $acd", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "${rows.count { it.value.frequencyHz > 0 }} 频点 · 分档 ${bin.speedBin ?: "默认"} · 运行 ACD $acd",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (gfxRail != null) {
+                            val deltaNote = if (key7Active && gfxRail.affectedLevels > 0) {
+                                " · 底层 ${gfxRail.formatDeltaSummary()}"
+                            } else ""
+                            Text(
+                                "本机 GFX 熔丝 · ${gfxRail.levels.size} 个角点 (${if (key7Active) "Key 7 生效" else "原厂"} · ${gfxRail.minRangeMv(key7Active)}–${gfxRail.maxRangeMv(key7Active)} mV$deltaNote)",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                         if (snapshot.activeBin == null) {
                             Text(
                                 if (snapshot.dtboPresent) {
@@ -206,10 +231,20 @@ internal fun GpuEditorScreen(
                     item {
                         val sharedFrequencies = reference?.localTables == null &&
                             reference?.voltages?.get(bin.speedBin).isNullOrEmpty() && stockLevels != null
+                        val sourceAvgDelta = remember(sourceRows, stockLevels, resolvedCorners, gfxRail, key7Active) {
+                            summarizeGfxAverageDelta(sourceRows, stockLevels, resolvedCorners, gfxRail, key7Active)
+                        }
+                        val draftAvgDelta = remember(rows, draftScore, stockLevels, resolvedCorners, gfxRail, key7Active) {
+                            if (draftScore != null) {
+                                summarizeGfxAverageDelta(rows, stockLevels, resolvedCorners, gfxRail, key7Active)
+                            } else null
+                        }
                         VoltageScoreCard(
                             reference = reference,
                             source = sourceScore,
                             draft = draftScore,
+                            sourceAvgDelta = sourceAvgDelta,
+                            draftAvgDelta = draftAvgDelta,
                             sharedFrequencies = sharedFrequencies,
                             hasReferenceLevels = stockLevels != null,
                             hasGenericReference = snapshot.voltageReference != null,
@@ -228,6 +263,12 @@ internal fun GpuEditorScreen(
                             stockLevels = stockLevels,
                             voltageCorners = voltageCorners,
                             referenceCorners = reference?.corners,
+                            gfxRail = gfxRail,
+                            key7Active = key7Active,
+                            liveGfxVoltage = liveGfxVoltage,
+                            liveGpuFreqHz = liveGpuFreqHz,
+                            qptMonitoring = qptMonitoring,
+                            onToggleQptMonitor = onToggleQptMonitor,
                         )
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             TextButton(onClick = { batchShifting = true }, enabled = state.editable) {
@@ -256,6 +297,14 @@ internal fun GpuEditorScreen(
                         val hz = row.value.frequencyHz
                         val point = (draftScore ?: sourceScore)?.points?.get(hz)
                         val effective = point?.effectiveLevel ?: voltageCorners?.resolve(row.value.voltageLevel)?.level
+                        val activeCorner = if (hz > 0L) {
+                            (effective?.toLong() ?: row.value.voltageLevel).let {
+                                gfxRail?.resolveGfxCorner(it, resolvedCorners)
+                            }
+                        } else null
+                        val stockCorner = if (point != null && hz > 0L) {
+                            gfxRail?.resolveGfxCorner(point.factoryLevel.toLong(), resolvedCorners)
+                        } else null
                         Surface(
                             modifier = Modifier.fillMaxWidth().clickable(
                                 enabled = state.editable && row.value.frequencyHz > 0,
@@ -272,25 +321,40 @@ internal fun GpuEditorScreen(
                                         row.value.acdLevel?.let { "ACD ${acdLabel(it)}" },
                                     )
                                     Text(details.joinToString(" · "), style = MaterialTheme.typography.labelSmall)
+                                    val breakdown = remember(stockCorner, activeCorner, key7Active) {
+                                        decomposeGfxVoltage(stockCorner, activeCorner, key7Active)
+                                    }
                                     if (point != null) {
+                                        val mvSuffix = breakdown?.formatRowSuffix(point.reduction).orEmpty()
                                         val difference = when {
-                                            point.reduction > 0 -> "低 ${point.reduction} 档"
-                                            point.reduction < 0 -> "高 ${-point.reduction} 档"
-                                            else -> "同档"
+                                            point.reduction > 0 -> "低 ${point.reduction} 档$mvSuffix"
+                                            point.reduction < 0 -> "高 ${-point.reduction} 档$mvSuffix"
+                                            else -> "同档$mvSuffix"
                                         }
                                         Text("基准 GFX ${point.factoryLevel} · $difference", style = MaterialTheme.typography.labelSmall)
                                     } else if (hz > 0 && stockLevels != null) {
+                                        val key7Note = if (breakdown?.hasKey7Stacking == true) {
+                                            " · Key7 ${formatSignedInt(breakdown.key7DeltaMv)} mV"
+                                        } else ""
                                         if (hz !in stockLevels) {
-                                            Text("基准表无同频点", style = MaterialTheme.typography.labelSmall)
+                                            Text("基准表无同频点$key7Note", style = MaterialTheme.typography.labelSmall)
                                         } else if (voltageCorners != null) {
-                                            Text("有效 GFX 档位暂无匹配基准", style = MaterialTheme.typography.labelSmall)
+                                            Text("有效 GFX 档位暂无匹配基准$key7Note", style = MaterialTheme.typography.labelSmall)
                                         }
                                     }
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
-                                    Text(row.value.voltageLevel.toString(), style = MaterialTheme.typography.titleMedium)
+                                    Text(row.value.voltageLevel.toString(), style = MaterialTheme.typography.titleMedium.merge(TabularStyle))
                                     if (hz > 0 && effective != null) {
-                                        Text("GFX $effective", style = MaterialTheme.typography.labelSmall)
+                                        Text("GFX $effective", style = MaterialTheme.typography.labelSmall.merge(TabularStyle))
+                                    }
+                                    if (activeCorner != null) {
+                                        Text(
+                                            text = activeCorner.formatRangeMv(key7Active),
+                                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
                                     }
                                 }
                             }
@@ -338,6 +402,9 @@ internal fun GpuEditorScreen(
         rows.getOrNull(index)?.let { row ->
             LevelDialog(
                 image, bin.index, index, row, image.frequencyChoices(rows, index), image.voltageChoices(rows, index),
+                gfxRail = gfxRail,
+                key7Active = key7Active,
+                corners = resolvedCorners,
                 removable = image.canReindex(bin) && rows.count { it.value.frequencyHz > 0 } > 1,
                 duplicable = image.canInsert(bin, rows),
                 onDismiss = { editing = null },
@@ -431,6 +498,8 @@ private fun VoltageScoreCard(
     reference: GpuVoltageReference?,
     source: GpuVoltageScore?,
     draft: GpuVoltageScore?,
+    sourceAvgDelta: GfxAverageDeltaSummary?,
+    draftAvgDelta: GfxAverageDeltaSummary?,
     sharedFrequencies: Boolean,
     hasReferenceLevels: Boolean,
     hasGenericReference: Boolean,
@@ -446,7 +515,7 @@ private fun VoltageScoreCard(
         color = MaterialTheme.colorScheme.primaryContainer,
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -454,7 +523,10 @@ private fun VoltageScoreCard(
             ) {
                 Text("GPU 电压评分", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 if (canSaveLocalBaseline) {
-                    TextButton(onClick = onSaveLocalBaseline) {
+                    TextButton(
+                        onClick = onSaveLocalBaseline,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
                         Text(if (hasLocalBaseline) "更新本机基准" else "存为本机基准")
                     }
                 }
@@ -484,20 +556,27 @@ private fun VoltageScoreCard(
                     style = MaterialTheme.typography.bodySmall,
                 )
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    VoltageScoreSection("当前镜像", source)
-                    draft?.let { VoltageScoreSection("草稿", it) }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    VoltageScoreSection(
+                        title = "当前镜像",
+                        report = source,
+                        avgDelta = sourceAvgDelta,
+                        showTitle = draft != null,
+                    )
+                    draft?.let {
+                        VoltageScoreSection(
+                            title = "草稿",
+                            report = it,
+                            avgDelta = draftAvgDelta,
+                            showTitle = true,
+                        )
+                    }
                 }
                 val label = if (useLocalBaseline) "本机" else if (sharedFrequencies) "通用基准" else "基准"
-                Text("$label ${reference.model} · ${reference.build}", style = MaterialTheme.typography.bodySmall)
-                if (sharedFrequencies) {
-                    Text("当前分档无专属基准，使用共享频点基准比较。", style = MaterialTheme.typography.bodySmall)
-                }
-                val estimated = source.estimate != null || draft?.estimate != null
+                val shareNote = if (sharedFrequencies) " · 共享频点" else ""
                 Text(
-                    if (estimated) "基准 100 分 · 曲线按重叠频段的 GFX 档差积分"
-                    else "基准 100 分 · 同频 GFX 档差按全部基准频点平均",
-                    style = MaterialTheme.typography.bodySmall,
+                    "$label ${reference.model} · ${reference.build}$shareNote（100 分起按档差）",
+                    style = MaterialTheme.typography.labelSmall,
                 )
             }
         }
@@ -505,37 +584,68 @@ private fun VoltageScoreCard(
 }
 
 @Composable
-private fun VoltageScoreSection(title: String, report: GpuVoltageScore) {
+private fun VoltageScoreSection(
+    title: String,
+    report: GpuVoltageScore,
+    avgDelta: GfxAverageDeltaSummary?,
+    showTitle: Boolean,
+) {
     val estimate = report.estimate
-    Text(title, style = MaterialTheme.typography.labelMedium)
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+    if (showTitle) {
+        Text(title, style = MaterialTheme.typography.labelMedium)
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         VoltageScoreValue(
-            "同频评分",
-            report.exactScore,
-            "可比频点 ${report.points.size}/${report.stockFrequencyCount}",
-            Modifier.weight(1f),
+            title = "同频评分",
+            valueText = report.exactScore?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—",
+            subline = "可比 ${report.points.size}/${report.stockFrequencyCount}",
+            modifier = Modifier.weight(1f),
         )
         VoltageScoreValue(
-            "曲线估算",
-            estimate?.score,
-            if (estimate == null) "暂无可比频段"
-            else String.format(Locale.ROOT, "重叠覆盖 %.1f%%", estimate.coverage * 100),
-            Modifier.weight(1f),
+            title = "曲线估算",
+            valueText = estimate?.score?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—",
+            subline = if (estimate == null) "暂无可比频段"
+            else String.format(Locale.ROOT, "覆盖 %.0f%%", estimate.coverage * 100),
+            modifier = Modifier.weight(1f),
         )
+        if (avgDelta != null) {
+            val rounded = if (kotlin.math.abs(avgDelta.avgTotalDeltaMv) < 0.05) 0.0 else avgDelta.avgTotalDeltaMv
+            val avgText = if (rounded == 0.0) "0.0 mV" else String.format(Locale.ROOT, "%+.1f mV", rounded)
+            val detail = when {
+                avgDelta.hasKey7Contribution && kotlin.math.abs(avgDelta.avgTableDeltaMv) >= 0.05 ->
+                    String.format(Locale.ROOT, "改表%+.0f/K7%+.0f", avgDelta.avgTableDeltaMv, avgDelta.avgKey7DeltaMv)
+                avgDelta.hasKey7Contribution ->
+                    String.format(Locale.ROOT, "Key7 %+.1f mV", avgDelta.avgKey7DeltaMv)
+                else -> "${avgDelta.matchedCount} 频点均值"
+            }
+            VoltageScoreValue(
+                title = "平均实压差",
+                valueText = avgText,
+                subline = detail,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
 @Composable
-private fun VoltageScoreValue(title: String, score: Double?, coverage: String, modifier: Modifier) {
+private fun VoltageScoreValue(title: String, valueText: String, subline: String, modifier: Modifier) {
     Column(modifier) {
-        Text(title, style = MaterialTheme.typography.labelMedium)
+        Text(title, style = MaterialTheme.typography.labelSmall)
         Text(
-            score?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—",
-            style = MaterialTheme.typography.headlineSmall,
+            text = valueText,
+            style = MaterialTheme.typography.titleLarge.merge(TabularStyle),
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
         )
-        Text(coverage, style = MaterialTheme.typography.labelSmall)
+        Text(subline, style = MaterialTheme.typography.labelSmall.merge(TabularStyle), maxLines = 1)
     }
+}
+
+private enum class GpuCurveMode(val label: String) {
+    MV("按电压"),
+    RANK("按档位"),
+    VLVL("按数值"),
 }
 
 private data class CurveChartPoint(
@@ -544,12 +654,18 @@ private data class CurveChartPoint(
     val stockReq: Long?,
     val stockEff: Int?,
     val stockRank: Int?,
+    val stockHiMv: Int?,
+    val stockLoMv: Int?,
     val sourceReq: Long?,
     val sourceEff: Int?,
     val sourceRank: Int?,
+    val sourceHiMv: Int?,
     val activeReq: Long,
     val activeEff: Int,
     val activeRank: Int?,
+    val activeHiMv: Int?,
+    val activeLoMv: Int?,
+    val breakdown: io.voltset.sm8850.core.GfxVoltageBreakdown? = null,
 )
 
 @Composable
@@ -560,12 +676,25 @@ private fun GpuVoltageCurveCard(
     stockLevels: Map<Long, Long>?,
     voltageCorners: GpuVoltageCorners?,
     referenceCorners: GpuVoltageCorners?,
+    gfxRail: CprRailTable?,
+    key7Active: Boolean,
+    liveGfxVoltage: RailVoltage? = null,
+    liveGpuFreqHz: Long = 0L,
+    qptMonitoring: Boolean = false,
+    onToggleQptMonitor: (() -> Unit)? = null,
 ) {
     val corners = voltageCorners ?: referenceCorners
     val activeRows = remember(draftRows) {
         draftRows.map { it.value }.filter { it.frequencyHz > 0L }.sortedBy { it.frequencyHz }
     }
     if (activeRows.size < 2) return
+    val liveRowIndex = remember(activeRows, liveGpuFreqHz) {
+        findNearestGpuFreqIndex(activeRows.map { it.frequencyHz }, liveGpuFreqHz)
+    }
+    val liveActiveMv = liveGfxVoltage?.activeMv
+    val liveSetpointMv = liveGfxVoltage?.setMv?.takeIf { it > 0 }
+    val liveAnyMv = liveActiveMv ?: liveSetpointMv
+    val liveMarkerColor = Color(0xFF0EA5E9)
 
     val hasDraftChanges = remember(sourceRows, draftRows) {
         draftRows.map { it.value.frequencyHz to it.value.voltageLevel } !=
@@ -575,37 +704,71 @@ private fun GpuVoltageCurveCard(
         sourceRows.map { it.value }.filter { it.frequencyHz > 0L }.associateBy { it.frequencyHz }
     }
 
-    val points = remember(activeRows, sourceByFreq, stockLevels, corners) {
+    val points = remember(activeRows, sourceByFreq, stockLevels, corners, gfxRail, key7Active) {
         activeRows.map { active ->
             val hz = active.frequencyHz
             val stkReq = stockLevels?.get(hz)
             val stkResolved = stkReq?.let { corners?.resolve(it) }
+            val stkEff = stkResolved?.level ?: stkReq?.toInt()
+            val stkCpr = stkEff?.let { gfxRail?.resolveGfxCorner(it.toLong(), corners) }
             val srcReq = sourceByFreq[hz]?.voltageLevel
             val srcResolved = srcReq?.let { corners?.resolve(it) }
+            val srcEff = srcResolved?.level ?: srcReq?.toInt()
+            val srcCpr = srcEff?.let { gfxRail?.resolveGfxCorner(it.toLong(), corners) }
             val actResolved = corners?.resolve(active.voltageLevel)
+            val actEff = actResolved?.level ?: active.voltageLevel.toInt()
+            val actCpr = gfxRail?.resolveGfxCorner(actEff.toLong(), corners)
             CurveChartPoint(
                 freqHz = hz,
                 labelMhz = mhz(hz),
                 stockReq = stkReq,
-                stockEff = stkResolved?.level ?: stkReq?.toInt(),
+                stockEff = stkEff,
                 stockRank = stkResolved?.index?.plus(1),
+                stockHiMv = stkCpr?.hiMv(key7Active),
+                stockLoMv = stkCpr?.loMv(key7Active),
                 sourceReq = srcReq,
-                sourceEff = srcResolved?.level ?: srcReq?.toInt(),
+                sourceEff = srcEff,
                 sourceRank = srcResolved?.index?.plus(1),
+                sourceHiMv = srcCpr?.hiMv(key7Active),
                 activeReq = active.voltageLevel,
-                activeEff = actResolved?.level ?: active.voltageLevel.toInt(),
+                activeEff = actEff,
                 activeRank = actResolved?.index?.plus(1),
+                activeHiMv = actCpr?.hiMv(key7Active),
+                activeLoMv = actCpr?.loMv(key7Active),
+                breakdown = decomposeGfxVoltage(stkCpr, actCpr, key7Active),
             )
         }
     }
 
     val hasStockCurve = remember(points) { points.count { it.stockEff != null } >= 2 }
+    val hasPureStockCurve = remember(points, key7Active) {
+        key7Active && points.count { p ->
+            val pure = p.breakdown?.pureStockHiMv
+            pure != null && pure != p.stockHiMv
+        } >= 2
+    }
     val supportsRankMode = remember(points, corners) {
         corners != null && points.all { it.activeRank != null }
     }
+    val supportsMvMode = remember(points) {
+        points.count { it.activeHiMv != null } >= 2
+    }
 
-    var rankMode by rememberSaveable(supportsRankMode) { mutableStateOf(supportsRankMode) }
-    val effectiveRankMode = rankMode && supportsRankMode
+    var modeName by rememberSaveable(supportsMvMode, supportsRankMode) {
+        mutableStateOf(
+            when {
+                supportsMvMode -> GpuCurveMode.MV.name
+                supportsRankMode -> GpuCurveMode.RANK.name
+                else -> GpuCurveMode.VLVL.name
+            },
+        )
+    }
+    val effectiveMode = when (GpuCurveMode.valueOf(modeName)) {
+        GpuCurveMode.MV -> if (supportsMvMode) GpuCurveMode.MV else if (supportsRankMode) GpuCurveMode.RANK else GpuCurveMode.VLVL
+        GpuCurveMode.RANK -> if (supportsRankMode) GpuCurveMode.RANK else GpuCurveMode.VLVL
+        GpuCurveMode.VLVL -> GpuCurveMode.VLVL
+    }
+    val effectiveRankMode = effectiveMode == GpuCurveMode.RANK
     var selectedIndex by remember(binIndex, points.size) { mutableIntStateOf(points.lastIndex) }
     val safeIndex = selectedIndex.coerceIn(0, points.lastIndex)
     val selected = points[safeIndex]
@@ -616,11 +779,18 @@ private fun GpuVoltageCurveCard(
     val onSurface = MaterialTheme.colorScheme.onSurface
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
     val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val pureStockColor = semantic.dangerAccent.copy(alpha = 0.78f)
     val baselineColor = Color(0xFFD97706) // crisp warm amber for reference curve
     val activeColor = semantic.goodAccent // vibrant emerald for undervolted curve
     val sourceOverlayColor = MaterialTheme.colorScheme.primary
     val activeLabel = if (hasDraftChanges) "草稿" else "当前镜像"
-    val baselineLabel = if (hasStockCurve) "原厂基准" else "当前镜像"
+    val showPureStockOnChart = effectiveMode == GpuCurveMode.MV && hasStockCurve && hasPureStockCurve
+    val livePlotMv = if (effectiveMode == GpuCurveMode.MV && liveRowIndex != null) liveAnyMv else null
+    val baselineLabel = when {
+        showPureStockOnChart -> "原厂表(Key7)"
+        hasStockCurve -> "原厂基准"
+        else -> "当前镜像"
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp),
@@ -633,28 +803,50 @@ private fun GpuVoltageCurveCard(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // Header + mode toggle
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = "GPU 频压曲线（${points.size} 档）",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                 )
-                if (supportsRankMode) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        CurveModePill(
-                            text = "按档位",
-                            selected = effectiveRankMode,
-                            onClick = { rankMode = true },
-                        )
-                        CurveModePill(
-                            text = "按数值",
-                            selected = !effectiveRankMode,
-                            onClick = { rankMode = false },
-                        )
+                if (supportsMvMode || supportsRankMode || onToggleQptMonitor != null) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (supportsMvMode) {
+                            CurveModePill(
+                                text = GpuCurveMode.MV.label,
+                                selected = effectiveMode == GpuCurveMode.MV,
+                                onClick = { modeName = GpuCurveMode.MV.name },
+                            )
+                        }
+                        if (supportsRankMode) {
+                            CurveModePill(
+                                text = GpuCurveMode.RANK.label,
+                                selected = effectiveMode == GpuCurveMode.RANK,
+                                onClick = { modeName = GpuCurveMode.RANK.name },
+                            )
+                        }
+                        if (supportsMvMode || supportsRankMode) {
+                            CurveModePill(
+                                text = GpuCurveMode.VLVL.label,
+                                selected = effectiveMode == GpuCurveMode.VLVL,
+                                onClick = { modeName = GpuCurveMode.VLVL.name },
+                            )
+                        }
+                        if (onToggleQptMonitor != null) {
+                            CurveModePill(
+                                text = if (qptMonitoring) "停PMIC" else "测PMIC",
+                                selected = qptMonitoring,
+                                onClick = onToggleQptMonitor,
+                            )
+                        }
                     }
                 }
             }
@@ -664,8 +856,11 @@ private fun GpuVoltageCurveCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                if (showPureStockOnChart) {
+                    CurveLegendItem(color = pureStockColor, label = "纯原厂(未开Key7)", dashed = true)
+                }
                 if (hasStockCurve) {
-                    CurveLegendItem(color = baselineColor, label = "原厂基准")
+                    CurveLegendItem(color = baselineColor, label = baselineLabel)
                 } else if (hasDraftChanges) {
                     CurveLegendItem(color = baselineColor, label = "当前镜像")
                 }
@@ -673,23 +868,54 @@ private fun GpuVoltageCurveCard(
                     CurveLegendItem(color = sourceOverlayColor, label = "当前镜像", dashed = true)
                 }
                 CurveLegendItem(color = activeColor, label = activeLabel)
+                if (livePlotMv != null && liveRowIndex != null) {
+                    val liveFreqM = mhz(activeRows[liveRowIndex].frequencyHz)
+                    val liveLegend = if (liveActiveMv != null) {
+                        "PMIC实测(${liveActiveMv}mV·${liveFreqM}M)"
+                    } else {
+                        "PMIC休眠设定(${livePlotMv}mV·${liveFreqM}M)"
+                    }
+                    CurveLegendItem(color = liveMarkerColor, label = liveLegend)
+                }
             }
 
             // Interactive readout strip for selected frequency
+            val selectedBreakdown = selected.breakdown
             val baseRank = if (hasStockCurve) selected.stockRank else selected.sourceRank
             val baseEff = if (hasStockCurve) selected.stockEff else selected.sourceEff
+            val baseHiMv = if (hasStockCurve) selected.stockHiMv else selected.sourceHiMv
             val dropSteps = if (baseRank != null && selected.activeRank != null) {
                 baseRank - selected.activeRank
             } else null
+            val mvSuffix = if (hasStockCurve && selectedBreakdown != null) {
+                selectedBreakdown.formatCurveBadgeSuffix(dropSteps)
+            } else {
+                val mvDelta = if (baseHiMv != null && selected.activeHiMv != null) {
+                    selected.activeHiMv - baseHiMv
+                } else null
+                when {
+                    mvDelta == null || mvDelta == 0 -> ""
+                    mvDelta > 0 -> " (+$mvDelta mV)"
+                    else -> " ($mvDelta mV)"
+                }
+            }
             val badgeText = when {
-                dropSteps != null && dropSteps > 0 -> "降 $dropSteps 档"
-                dropSteps != null && dropSteps < 0 -> "升 ${-dropSteps} 档"
+                dropSteps != null && dropSteps > 0 -> "降 $dropSteps 档$mvSuffix"
+                dropSteps != null && dropSteps < 0 -> "升 ${-dropSteps} 档$mvSuffix"
+                dropSteps == 0 && mvSuffix.isNotEmpty() -> mvSuffix.removePrefix(" · ")
                 dropSteps == 0 -> "同档"
                 else -> null
             }
+            val effectiveMvDelta = if (hasStockCurve) {
+                selectedBreakdown?.totalDeltaMv
+            } else {
+                selectedBreakdown?.key7DeltaMv?.takeIf { it != 0 }
+            }
             val (badgeBg, badgeFg) = when {
-                dropSteps != null && dropSteps > 0 -> semantic.goodContainer to semantic.onGoodContainer
-                dropSteps != null && dropSteps < 0 -> semantic.warnContainer to semantic.onWarnContainer
+                (effectiveMvDelta != null && effectiveMvDelta < 0) || (effectiveMvDelta == null && dropSteps != null && dropSteps > 0) ->
+                    semantic.goodContainer to semantic.onGoodContainer
+                (effectiveMvDelta != null && effectiveMvDelta > 0) || (effectiveMvDelta == null && dropSteps != null && dropSteps < 0) ->
+                    semantic.warnContainer to semantic.onWarnContainer
                 else -> surfaceColor to onSurfaceVariant
             }
 
@@ -747,17 +973,33 @@ private fun GpuVoltageCurveCard(
                         }
                     }
                     val detailLine = buildString {
-                        if (baseEff != null && (hasStockCurve || hasDraftChanges)) {
-                            append(baselineLabel)
-                            append(' ')
+                        val pureStockMv = selectedBreakdown?.pureStockHiMv
+                        if (hasStockCurve && key7Active && pureStockMv != null && pureStockMv != baseHiMv && baseEff != null) {
+                            val curTag = if (hasDraftChanges) "草稿" else "当前"
+                            append("纯原厂 ")
                             append(baseEff)
-                            baseRank?.let { append(" (L$it)") }
-                            append(" → ")
+                            append(' ')
+                            append(pureStockMv)
+                            if (baseHiMv != null && (baseHiMv != selected.activeHiMv || baseEff != selected.activeEff)) {
+                                append(" → Key7基准 $baseHiMv")
+                            }
+                            append(" → $curTag ${selected.activeEff}")
+                            selected.activeHiMv?.let { append(" $it") }
+                            append(" mV")
+                        } else {
+                            if (baseEff != null && (hasStockCurve || hasDraftChanges)) {
+                                append(baselineLabel)
+                                append(' ')
+                                append(baseEff)
+                                baseRank?.let { append(" (L$it)") }
+                                baseHiMv?.let { append(" $it mV") }
+                                append(" → ")
+                            }
+                            append(activeLabel)
+                            append(' ')
+                            append(selected.activeEff)
+                            selected.activeRank?.let { append(" (L$it)") }
                         }
-                        append(activeLabel)
-                        append(' ')
-                        append(selected.activeEff)
-                        selected.activeRank?.let { append(" (L$it)") }
                         if (selected.activeReq.toInt() != selected.activeEff) {
                             append(" · 请求 ${selected.activeReq}")
                         }
@@ -768,10 +1010,39 @@ private fun GpuVoltageCurveCard(
                         fontFamily = FontFamily.Monospace,
                         color = onSurfaceVariant,
                     )
+                    if (selected.activeLoMv != null && selected.activeHiMv != null) {
+                        val rangeText = if (selected.activeLoMv == selected.activeHiMv) {
+                            "${selected.activeHiMv} mV"
+                        } else {
+                            "${selected.activeLoMv}–${selected.activeHiMv} mV"
+                        }
+                        val breakdownClause = selectedBreakdown?.formatRangeClause()
+                        val cprNote = when {
+                            breakdownClause != null -> "闭环底线–上限 · $breakdownClause"
+                            key7Active -> "Key 7 实效 [闭环底线–上限]"
+                            else -> "原厂熔丝 [闭环底线–上限]"
+                        }
+                        Text(
+                            text = "本机 GFX 电压：$rangeText（$cprNote）",
+                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (livePlotMv != null && liveRowIndex != null) {
+                        val liveFreqText = mhz(activeRows[liveRowIndex].frequencyHz)
+                        val liveStatus = if (liveActiveMv != null) "实测 $liveActiveMv mV" else "休眠设定 $livePlotMv mV"
+                        Text(
+                            text = "实时 PMIC（$liveFreqText MHz）：$liveStatus",
+                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF0284C7),
+                        )
+                    }
                 }
             }
 
-            // Interactive Canvas chart: X-axis = Voltage corner, Y-axis = Every GPU frequency (MHz)
+            // Interactive Canvas chart: X-axis = Voltage (mV or corner), Y-axis = Every GPU frequency (MHz)
             val density = LocalDensity.current
             val yLabelPaintNormal = remember(onSurfaceVariant, density, points.size) {
                 AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
@@ -804,27 +1075,49 @@ private fun GpuVoltageCurveCard(
             val padBottomPx = with(density) { (if (effectiveRankMode) 42.dp else 26.dp).toPx() }
             val chartHeightDp = (points.size * 16 + if (effectiveRankMode) 58 else 42).coerceIn(240, 420).dp
 
-            val curveSeries = remember(points, effectiveRankMode, hasStockCurve, hasDraftChanges) {
+            val curveSeries = remember(points, effectiveMode, hasStockCurve, hasDraftChanges, showPureStockOnChart) {
                 val rawActive = mutableListOf<Pair<Int, Float>>()
                 val rawBase = mutableListOf<Pair<Int, Float>>()
                 val rawSource = mutableListOf<Pair<Int, Float>>()
+                val rawPureStock = mutableListOf<Pair<Int, Float>>()
                 points.forEachIndexed { i, p ->
-                    val actVal = if (effectiveRankMode) p.activeRank?.toFloat() else p.activeEff.toFloat()
+                    val actVal = when (effectiveMode) {
+                        GpuCurveMode.MV -> p.activeHiMv?.toFloat()
+                        GpuCurveMode.RANK -> p.activeRank?.toFloat()
+                        GpuCurveMode.VLVL -> p.activeEff.toFloat()
+                    }
                     if (actVal != null) rawActive += i to actVal
 
+                    if (showPureStockOnChart) {
+                        p.breakdown?.pureStockHiMv?.toFloat()?.let { rawPureStock += i to it }
+                    }
+
                     val baseVal = if (hasStockCurve) {
-                        if (effectiveRankMode) p.stockRank?.toFloat() else p.stockEff?.toFloat()
+                        when (effectiveMode) {
+                            GpuCurveMode.MV -> p.stockHiMv?.toFloat()
+                            GpuCurveMode.RANK -> p.stockRank?.toFloat()
+                            GpuCurveMode.VLVL -> p.stockEff?.toFloat()
+                        }
                     } else if (hasDraftChanges) {
-                        if (effectiveRankMode) p.sourceRank?.toFloat() else p.sourceEff?.toFloat()
+                        when (effectiveMode) {
+                            GpuCurveMode.MV -> p.sourceHiMv?.toFloat()
+                            GpuCurveMode.RANK -> p.sourceRank?.toFloat()
+                            GpuCurveMode.VLVL -> p.sourceEff?.toFloat()
+                        }
                     } else null
                     if (baseVal != null) rawBase += i to baseVal
 
                     if (hasStockCurve && hasDraftChanges) {
-                        val srcVal = if (effectiveRankMode) p.sourceRank?.toFloat() else p.sourceEff?.toFloat()
+                        val srcVal = when (effectiveMode) {
+                            GpuCurveMode.MV -> p.sourceHiMv?.toFloat()
+                            GpuCurveMode.RANK -> p.sourceRank?.toFloat()
+                            GpuCurveMode.VLVL -> p.sourceEff?.toFloat()
+                        }
                         if (srcVal != null) rawSource += i to srcVal
                     }
                 }
 
+                val fitPureStock = fitSmoothSeries(rawPureStock)
                 val fitBase = fitSmoothSeries(rawBase)
                 val fitSource = fitSmoothSeries(rawSource)
                 var fitActive = fitSmoothSeries(rawActive)
@@ -851,8 +1144,10 @@ private fun GpuVoltageCurveCard(
                 }
 
                 FittedCurveSeries(
+                    rawPureStock = rawPureStock,
                     rawBase = rawBase,
                     rawActive = rawActive,
+                    fitPureStock = fitPureStock,
                     fitBase = fitBase,
                     fitSource = fitSource,
                     fitActive = fitActive,
@@ -882,8 +1177,11 @@ private fun GpuVoltageCurveCard(
                 val allX = buildList {
                     for ((_, v) in curveSeries.rawActive) add(v)
                     for ((_, v) in curveSeries.rawBase) add(v)
+                    for ((_, v) in curveSeries.rawPureStock) add(v)
                     for ((_, v) in curveSeries.fitActive) add(v)
                     for ((_, v) in curveSeries.fitBase) add(v)
+                    for ((_, v) in curveSeries.fitPureStock) add(v)
+                    if (livePlotMv != null) add(livePlotMv.toFloat())
                 }
                 val rawMinX = allX.minOrNull() ?: 0f
                 val rawMaxX = allX.maxOrNull() ?: 1f
@@ -910,7 +1208,8 @@ private fun GpuVoltageCurveCard(
                     val count = 5
                     (0..count).map { step ->
                         val v = rawMinX + spanX * step / count.toFloat()
-                        v to v.roundToInt().toString()
+                        val lbl = if (effectiveMode == GpuCurveMode.MV) "${v.roundToInt()}mV" else v.roundToInt().toString()
+                        v to lbl
                     }.distinctBy { it.second }
                 }
 
@@ -986,9 +1285,11 @@ private fun GpuVoltageCurveCard(
                 }
 
                 // Map fitted & raw series into screen coordinates (X = voltage, Y = frequency)
+                val pureStockFitPts = curveSeries.fitPureStock.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
                 val baseFitPts = curveSeries.fitBase.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
                 val sourceFitPts = curveSeries.fitSource.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
                 val activeFitPts = curveSeries.fitActive.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
+                val pureStockRealPts = curveSeries.rawPureStock.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
                 val baseRealPts = curveSeries.rawBase.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
                 val activeRealPts = curveSeries.rawActive.map { (i, v) -> i to Offset(xOf(v), yOf(i)) }
 
@@ -1014,7 +1315,15 @@ private fun GpuVoltageCurveCard(
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
                 )
 
-                // Draw smooth fitted curves: baseline -> optional flashed-source overlay -> active
+                // Draw smooth fitted curves: optional pure-stock (Key 7 off) -> baseline -> optional source -> active
+                if (pureStockFitPts.size >= 2) {
+                    drawSmoothCurvePath(
+                        pureStockFitPts.map { it.second },
+                        pureStockColor,
+                        1.8f,
+                        PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())),
+                    )
+                }
                 drawSmoothCurvePath(baseFitPts.map { it.second }, baselineColor, 2.0f)
                 if (sourceFitPts.size >= 2) {
                     drawSmoothCurvePath(
@@ -1027,6 +1336,12 @@ private fun GpuVoltageCurveCard(
                 drawSmoothCurvePath(activeFitPts.map { it.second }, activeColor, 2.5f)
 
                 // Draw subtle actual discrete scatter points, with crisp highlight on selected frequency
+                for ((idx, pt) in pureStockRealPts) {
+                    if (idx == safeIndex) continue
+                    val r = 1.8.dp.toPx()
+                    drawCircle(color = surfaceColor.copy(alpha = 0.85f), radius = r + 0.7.dp.toPx(), center = pt)
+                    drawCircle(color = pureStockColor.copy(alpha = 0.55f), radius = r, center = pt)
+                }
                 for ((idx, pt) in baseRealPts) {
                     if (idx == safeIndex) continue
                     val r = 2.0.dp.toPx()
@@ -1039,6 +1354,11 @@ private fun GpuVoltageCurveCard(
                     drawCircle(color = surfaceColor.copy(alpha = 0.85f), radius = r + 0.8.dp.toPx(), center = pt)
                     drawCircle(color = activeColor.copy(alpha = 0.65f), radius = r, center = pt)
                 }
+                pureStockRealPts.firstOrNull { it.first == safeIndex }?.second?.let { pt ->
+                    val r = 3.8.dp.toPx()
+                    drawCircle(color = surfaceColor, radius = r + 1.2.dp.toPx(), center = pt)
+                    drawCircle(color = pureStockColor, radius = r, center = pt)
+                }
                 baseRealPts.firstOrNull { it.first == safeIndex }?.second?.let { pt ->
                     val r = 4.2.dp.toPx()
                     drawCircle(color = surfaceColor, radius = r + 1.4.dp.toPx(), center = pt)
@@ -1049,10 +1369,35 @@ private fun GpuVoltageCurveCard(
                     drawCircle(color = surfaceColor, radius = r + 1.4.dp.toPx(), center = pt)
                     drawCircle(color = activeColor, radius = r, center = pt)
                 }
+                if (livePlotMv != null && liveRowIndex != null) {
+                    val livePt = Offset(xOf(livePlotMv.toFloat()), yOf(liveRowIndex))
+                    activeRealPts.firstOrNull { it.first == liveRowIndex }?.second?.let { planPt ->
+                        drawLine(
+                            color = liveMarkerColor.copy(alpha = 0.72f),
+                            start = livePt,
+                            end = planPt,
+                            strokeWidth = 1.6.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx())),
+                        )
+                    }
+                    val innerR = 4.2.dp.toPx()
+                    if (liveActiveMv != null) {
+                        drawCircle(color = liveMarkerColor.copy(alpha = 0.24f), radius = 7.5.dp.toPx(), center = livePt)
+                        drawCircle(color = surfaceColor, radius = innerR + 1.4.dp.toPx(), center = livePt)
+                        drawCircle(color = liveMarkerColor, radius = innerR, center = livePt)
+                    } else {
+                        drawCircle(color = surfaceColor, radius = innerR + 1.0.dp.toPx(), center = livePt)
+                        drawCircle(color = liveMarkerColor, radius = innerR, center = livePt, style = Stroke(width = 2.dp.toPx()))
+                    }
+                }
             }
 
             Text(
-                text = "平滑拟合曲线 + 实测散点 · 点击频点行或 ▲▼ 查看详情（纵轴：MHz · 横轴：GFX 电压档，越靠左电压越低）",
+                text = when (effectiveMode) {
+                    GpuCurveMode.MV -> "平滑拟合曲线 + 实测散点 · 点击频点行或 ▲▼ 查看详情（纵轴：MHz · 横轴：GFX 上限电压 mV，越靠左越低）"
+                    GpuCurveMode.RANK -> "平滑拟合曲线 + 实测散点 · 点击频点行或 ▲▼ 查看详情（纵轴：MHz · 横轴：GFX 电压档，越靠左电压越低）"
+                    GpuCurveMode.VLVL -> "平滑拟合曲线 + 实测散点 · 点击频点行或 ▲▼ 查看详情（纵轴：MHz · 横轴：GFX vlvl 请求值）"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = onSurfaceVariant,
             )
@@ -1061,8 +1406,10 @@ private fun GpuVoltageCurveCard(
 }
 
 private data class FittedCurveSeries(
+    val rawPureStock: List<Pair<Int, Float>>,
     val rawBase: List<Pair<Int, Float>>,
     val rawActive: List<Pair<Int, Float>>,
+    val fitPureStock: List<Pair<Int, Float>>,
     val fitBase: List<Pair<Int, Float>>,
     val fitSource: List<Pair<Int, Float>>,
     val fitActive: List<Pair<Int, Float>>,
@@ -1163,6 +1510,7 @@ private fun ExportResultDialog(
 @Composable
 private fun LevelDialog(
     image: GpuVendorBoot, bin: Int, index: Int, row: GpuRow, frequencies: List<Long>, levels: List<Long>,
+    gfxRail: CprRailTable?, key7Active: Boolean, corners: GpuVoltageCorners?,
     removable: Boolean, duplicable: Boolean, onDismiss: () -> Unit,
     onEdit: (GpuLevelValue) -> String?, onRemove: () -> Unit, onDuplicate: () -> Unit,
 ) {
@@ -1178,7 +1526,15 @@ private fun LevelDialog(
                     value = image.carryAcd(bin, row.copy(value = value.copy(frequencyHz = it))).value
                     error = null
                 }
-                SelectValue("电压档位", value.voltageLevel, levels, Long::toString) {
+                SelectValue(
+                    "电压档位",
+                    value.voltageLevel,
+                    levels,
+                    { lvl ->
+                        val c = gfxRail?.resolveGfxCorner(lvl, corners)
+                        if (c != null) "$lvl (${c.formatRangeMv(key7Active)})" else lvl.toString()
+                    },
+                ) {
                     value = value.copy(voltageLevel = it)
                     error = null
                 }

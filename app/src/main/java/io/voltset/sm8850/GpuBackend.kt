@@ -3,6 +3,7 @@ package io.voltset.sm8850
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import io.voltset.sm8850.core.CprRailTable
 import io.voltset.sm8850.core.GpuDraft
 import io.voltset.sm8850.core.GpuVendorBoot
 import io.voltset.sm8850.core.GpuVoltageCorners
@@ -31,6 +32,8 @@ internal data class GpuSnapshot(
     val runtimeAcd: Boolean?,
     val voltageReference: GpuVoltageReference?,
     val voltageCorners: GpuVoltageCorners?,
+    val gfxVoltageRail: CprRailTable? = null,
+    val cdtKey7Active: Boolean = false,
     val hasAvbFooter: Boolean = false,
     val dtboPresent: Boolean = false,
 ) {
@@ -78,9 +81,18 @@ internal class GpuBackend(private val context: Context) {
         val current = readDeviceInfo(includeVoltageCorners = true)
         check(current.source == source) { "读取期间启动状态发生变化，请重新读取" }
         val reference = GpuFactoryReference.voltageForSoc(current.socModel, current.socId)
+        val cprOverview = runCatching { backend.readCprRails() }.getOrNull()
         return GpuSnapshot(
-            source, image, image.matchRuntimeBin(current.availableFrequencies), current.runtimeAcd,
-            reference, current.voltageCorners, hasAvbFooter = hasAvbFooter, dtboPresent = current.dtboPresent,
+            source = source,
+            image = image,
+            activeBin = image.matchRuntimeBin(current.availableFrequencies),
+            runtimeAcd = current.runtimeAcd,
+            voltageReference = reference,
+            voltageCorners = current.voltageCorners,
+            gfxVoltageRail = cprOverview?.gfxRail,
+            cdtKey7Active = cprOverview?.key7Active == true,
+            hasAvbFooter = hasAvbFooter,
+            dtboPresent = current.dtboPresent,
         )
     }
 

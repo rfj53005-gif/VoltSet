@@ -760,6 +760,48 @@ find_partition_dev() {
     return 1
 }
 
+active_slot_suffix() {
+    local slot
+    slot=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
+    if [ -z "$slot" ]; then
+        case "$(getprop ro.boot.slot 2>/dev/null || true)" in
+            a) slot=_a ;;
+            b) slot=_b ;;
+        esac
+    fi
+    case "$slot" in
+        _a|_b) printf '%s\n' "$slot" ;;
+        *) return 1 ;;
+    esac
+}
+
+emit_cpr_rails() {
+    local slot xbl_dev xcfg_dev qf_src soc_rev helper key7
+    [ "$#" = 0 ] || die "cpr_rails 参数无效"
+    helper=$(install_native_helper vsetcpr) || die "无法部署系统电源轨解析组件"
+    slot=$(active_slot_suffix) || slot=
+    if [ -n "$slot" ]; then
+        xbl_dev=$(find_partition_dev "xbl$slot") || xbl_dev=
+        xcfg_dev=$(find_partition_dev "xbl_config$slot") || xcfg_dev=-
+    else
+        xbl_dev=$(find_partition_dev xbl) || xbl_dev=
+        xcfg_dev=$(find_partition_dev xbl_config) || xcfg_dev=-
+    fi
+    [ -n "$xbl_dev" ] || die "未找到活动槽位的 xbl${slot} 分区"
+    qf_src=/sys/bus/nvmem/devices
+    [ -d "$qf_src" ] || die "未找到可读的 QFPROM 熔丝节点"
+    soc_rev=$(cat /sys/devices/soc0/revision 2>/dev/null || true)
+    soc_rev=${soc_rev:-2.0}
+    mkdir -p "$root" && chmod 700 "$root" || die "无法创建 VoltSet 数据目录"
+    work=$(mktemp -d "$root/cpr.XXXXXXXX")
+    key7=$(cdt_key7)
+    printf 'SLOT=%s\n' "${slot:-none}"
+    printf 'SOC_MODEL=%s\n' "$(getprop ro.soc.model 2>/dev/null || printf 'unknown')"
+    printf 'SOC_REV=%s\n' "$soc_rev"
+    printf 'CDT_KEY7=%s\n' "$key7"
+    "$helper" "$xbl_dev" "$qf_src" "$xcfg_dev" "$soc_rev"
+}
+
 emit_gpu_corners() {
     local mp db gfx
     for mp in /sys/kernel/debug $(awk '$3 == "debugfs" { print $2 }' /proc/mounts); do
@@ -1350,6 +1392,7 @@ needs_debugfs=0
 case "$action" in
     gpu_info) emit_gpu_info "$@"; exit ;;
     gpu_corners) emit_gpu_corners; exit ;;
+    cpr_rails) emit_cpr_rails "$@"; exit ;;
     power_stream)
         [ "$#" -le 1 ] || die "power_stream 参数无效"
         helper=$(install_native_helper vsetqpt) || die "无法部署 QPT 采样程序"

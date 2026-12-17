@@ -18,6 +18,8 @@
     busyAction: null,
     error: null,
     snapshot: null,
+    cprRails: null,
+    cprRailsError: null,
     clusterFilter: null,
     expandedSets: new Set(),
     autoRestore: C.parseAutoRestoreConfig(''),
@@ -280,6 +282,14 @@
       }
       state.snapshot = snap;
       state.error = null;
+      try {
+        const railsRaw = await runBackendSmall(['cpr_rails'], 20000);
+        state.cprRails = C.parseCprRails(railsRaw, snap.cdtStatus?.key7Enabled ?? null);
+        state.cprRailsError = null;
+      } catch (railsErr) {
+        state.cprRails = null;
+        state.cprRailsError = railsErr.message || '系统电源轨读取失败';
+      }
     } catch (e) {
       state.error = e.message || '读取设备状态失败';
     } finally {
@@ -1416,6 +1426,70 @@
     if (snap.scmiError) {
       out.push(`<div class="card warn-box"><div class="title-sm">未能读取 SCMI 电压表</div><div style="font-size:13px">${esc(snap.scmiError)}<br>内核：${esc(snap.kernelRelease)}</div></div>`);
       return out.join('');
+    }
+
+    if (state.cprRails || state.cprRailsError) {
+      if (state.cprRails) {
+        const cr = state.cprRails;
+        const badge = cr.key7Active
+          ? `<span class="chip good tnum">Key 7 生效 · ${cr.affectedRailCount}/${cr.rails.length} 轨降压</span>`
+          : `<span class="chip tnum">原厂熔丝 · ${cr.rails.length} 轨</span>`;
+        const railItems = cr.rails
+          .map((rail) => {
+            const desc = C.describeCprRail(rail.id, rail.rawName);
+            const deltaStr = !cr.key7Active
+              ? `${rail.minStockMv}–${rail.maxStockMv} mV`
+              : rail.affectedLevels === 0
+              ? '无变化'
+              : rail.minDeltaMv === rail.maxDeltaMv
+              ? C.formatSignedMv(rail.minDeltaMv)
+              : C.formatRange(rail.minDeltaMv, rail.maxDeltaMv);
+            const cls = !cr.key7Active || rail.affectedLevels === 0 ? 'chip tnum' : desc.risk ? 'chip warn tnum' : 'chip good tnum';
+            const rowsHtml = rail.levels
+              .map(
+                (l) =>
+                  `<div class="detail-row tnum"><span class="mono">vlvl ${l.vlvl}</span><span>${
+                    cr.key7Active ? `${l.stockLoMv}–${l.stockHiMv} → ${l.key7LoMv}–${l.key7HiMv} mV` : `${l.stockLoMv}–${l.stockHiMv} mV`
+                  }</span><span class="${l.deltaHiMv < 0 ? 'good-text' : 'muted'}">${
+                    cr.key7Active && l.deltaHiMv !== 0 ? C.formatSignedMv(l.deltaHiMv) : '—'
+                  }</span></div>`
+              )
+              .join('');
+            return `
+              <details class="subbox" style="padding:8px 10px">
+                <summary class="row-between" style="cursor:pointer;list-style:none">
+                  <span><strong class="mono">${esc(desc.code)}</strong> · ${esc(desc.title)}</span>
+                  <span class="${cls}">${esc(deltaStr)}</span>
+                </summary>
+                <div class="muted" style="font-size:12px;margin-top:4px">${esc(desc.short)} · ${rail.levels.length} 档 · ${
+                  rail.isClosedLoop ? '闭环' : '开环'
+                }</div>
+                <div style="margin-top:6px">${rowsHtml}</div>
+              </details>
+            `;
+          })
+          .join('');
+        out.push(`
+          <div class="card">
+            <div class="row-between">
+              <div>
+                <div class="title-md">系统电源轨计划</div>
+                <div class="muted" style="font-size:12px">xbl${esc(cr.slot)} + QFPROM（${esc(cr.engine || 'CPR')} · ${(
+                  cr.elapsedUs / 1000
+                ).toFixed(1)} ms）；不含 CPU OEM Set</div>
+              </div>
+              ${badge}
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px">${railItems}</div>
+          </div>
+        `);
+      } else {
+        out.push(
+          `<div class="card warn-box"><div class="title-sm">未能读取系统电源轨</div><div style="font-size:13px">${esc(
+            state.cprRailsError
+          )}</div></div>`
+        );
+      }
     }
 
     const filtered = state.clusterFilter === null ? rows : rows.filter((r) => r.domain === state.clusterFilter);

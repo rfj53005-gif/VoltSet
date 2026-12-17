@@ -73,6 +73,7 @@ val syncKernelModules by tasks.registering(Sync::class) {
 val nativeHelperFiles = listOf(
     rootProject.file("native/vsetns/prebuilt/arm64-v8a/vsetns"),
     rootProject.file("native/qpt/prebuilt/arm64-v8a/vsetqpt"),
+    rootProject.file("native/cpr_rails/prebuilt/arm64-v8a/vsetcpr"),
 )
 
 val syncNativeHelpers by tasks.registering(Sync::class) {

@@ -10,3 +10,4 @@ local.properties
 *.p12
 *.jks
 *.keystore
+.mcp-trash/

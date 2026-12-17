@@ -4,8 +4,10 @@ import android.content.Context
 import android.net.Uri
 import io.voltset.sm8850.core.AutoRestoreSnapshot
 import io.voltset.sm8850.core.CompatibilityChecker
+import io.voltset.sm8850.core.CprRailOverview
 import io.voltset.sm8850.core.DeviceSnapshot
 import io.voltset.sm8850.core.ScmiPoint
+import io.voltset.sm8850.core.descriptorForRail
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +20,7 @@ internal object DiagnosticExporter {
         context: Context,
         snapshot: DeviceSnapshot,
         autoRestore: AutoRestoreSnapshot?,
+        cprRails: CprRailOverview?,
         appVersion: String,
         uri: Uri,
     ) = withContext(Dispatchers.IO) {
@@ -33,6 +36,9 @@ internal object DiagnosticExporter {
                 }
                 writeTextEntry(zip, "pdp-cdb-summary.json", formatPdpCdbJson(snapshot))
                 writeTextEntry(zip, "pdp-limits-summary.json", formatPdpLimitsJson(snapshot))
+                if (cprRails != null) {
+                    writeTextEntry(zip, "cpr-rails-summary.json", formatCprRailsJson(cprRails))
+                }
                 writeTextEntry(zip, "system-probe.txt", formatProbeText(snapshot, autoRestore))
             }
         }
@@ -99,6 +105,50 @@ internal object DiagnosticExporter {
         }
         root.put("clus0", clusterArray(0))
         root.put("clus1", clusterArray(1))
+        return root.toString(2)
+    }
+
+    private fun formatCprRailsJson(overview: CprRailOverview): String {
+        val root = JSONObject()
+            .put("slot", overview.slot)
+            .put("socModel", overview.socModel)
+            .put("socRev", overview.socRev)
+            .put("engine", overview.engine)
+            .put("cprRev", overview.cprRev)
+            .put("cprHash", overview.cprHash)
+            .put("cprBinEntries", overview.cprBinEntries)
+            .put("qfpromRegions", overview.qfpromRegions)
+            .put("key7Active", overview.key7Active)
+            .put("elapsedUs", overview.elapsedUs)
+        val railsArr = JSONArray()
+        for (rail in overview.rails) {
+            val desc = descriptorForRail(rail.id, rail.rawName)
+            val levelsArr = JSONArray()
+            for (lvl in rail.levels) {
+                levelsArr.put(
+                    JSONObject()
+                        .put("index", lvl.index)
+                        .put("cornerId", lvl.cornerId)
+                        .put("vlvl", lvl.vlvl)
+                        .put("stockLoMv", lvl.stockLoMv)
+                        .put("stockHiMv", lvl.stockHiMv)
+                        .put("key7LoMv", lvl.key7LoMv)
+                        .put("key7HiMv", lvl.key7HiMv)
+                        .put("sltMarginUv", lvl.sltMarginUv),
+                )
+            }
+            railsArr.put(
+                JSONObject()
+                    .put("id", "0x${rail.id.toString(16)}")
+                    .put("code", desc.code)
+                    .put("rawName", rail.rawName)
+                    .put("funcId", rail.funcId)
+                    .put("hasAgingSensor", rail.hasAgingSensor)
+                    .put("stepUv", rail.stepUv)
+                    .put("levels", levelsArr),
+            )
+        }
+        root.put("rails", railsArr)
         return root.toString(2)
     }
 

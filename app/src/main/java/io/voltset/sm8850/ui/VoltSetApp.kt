@@ -133,6 +133,10 @@ internal fun VoltSetApp(
                 GpuEditorScreen(
                     state = gpuState,
                     model = gpuModel,
+                    liveGfxVoltage = state.liveVoltages?.gfx,
+                    liveGpuFreqHz = state.liveGpuFreqHz,
+                    qptMonitoring = state.qptMonitoring,
+                    onToggleQptMonitor = onToggleQptMonitor,
                     onPickConfig = { gpuConfigInput.launch(arrayOf("application/json", "text/plain", "application/octet-stream", "application/gzip")) },
                     onSaveConfig = { gpuConfigOutput.launch(it) },
                     onSaveImage = { gpuImageOutput.launch(it) },

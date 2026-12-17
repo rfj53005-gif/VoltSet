@@ -1170,3 +1170,29 @@ test('WebUI shows SCMI-verified boot Set and one-tap re-arm when SDAM2 is reset 
   assert.match(html, /id="rebootBtn"/);
 
 });
+
+test('backend cpr_rails installs vsetcpr helper and passes xbl, qfprom, xbl_config, and soc_rev', (t) => {
+  const f = fixture(t);
+  f.write('/dev/block/by-name/xbl_a', 'xbl-bytes');
+  f.write('/dev/block/by-name/xbl_config_a', 'xcfg-bytes');
+  f.write('/sys/bus/nvmem/devices/qfprom0/nvmem', Buffer.alloc(16));
+  f.write('/sys/devices/soc0/revision', '2.0\n');
+  f.write('/data/adb/modules/voltset/backend/bin/vsetcpr', [
+    '#!/bin/sh',
+    'echo "ARGS:$*"',
+    'echo "CPR_OK version=2 engine=v253 chip_ver=0x20000 cpr_rev=1 hash=ABC cpr_bin_entries=1 qfprom_regions=1 elapsed_us=10"',
+    'echo "RAIL id=0x103 name=GFX func=4 aging=1 step_uv=4000 modes=1"',
+    'echo "MODE id=0x103 idx=0 corner=3 vlvl=50 stock_hi=500 stock_lo=476 key7_hi=488 key7_lo=464 slt_uv=-10000"',
+    'echo "CPR_END elapsed_us=12"',
+  ].join('\n'), 0o755);
+
+  const res = f.backend('cpr_rails');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /^SLOT=_a$/m);
+  assert.match(res.stdout, /^SOC_MODEL=SM8850$/m);
+  assert.match(res.stdout, /^SOC_REV=2\.0$/m);
+  assert.match(res.stdout, /^CDT_KEY7=off$/m);
+  assert.match(res.stdout, /ARGS:.*xbl_a .*\/sys\/bus\/nvmem\/devices .*xbl_config_a 2\.0/);
+  const parsed = C.parseCprRails(res.stdout);
+  assert.equal(parsed.rails[0].levels[0].key7LoMv, 464);
+});

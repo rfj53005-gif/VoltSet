@@ -193,6 +193,18 @@ internal fun VoltageScreen(
                 }
             }
 
+            if (state.cprRails != null || state.cprRailsError != null) {
+                item(key = "system_power_rails") {
+                    Box(Modifier.padding(top = 12.dp)) {
+                        SystemPowerRailsCard(
+                            overview = state.cprRails,
+                            error = state.cprRailsError,
+                            liveVoltages = state.liveVoltages,
+                        )
+                    }
+                }
+            }
+
             item(key = "filters") {
                 FlowRow(
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp),
