@@ -1209,6 +1209,19 @@ test('backend read_power_records and read_auto_restore share flock -s concurrent
   const lockPath = f.at(DATA + '/lock');
   const bundle = f.at('/data/adb/modules/voltset/backend');
   const script = bundle + '/voltset.sh';
+  // Enforce Android Toybox flock flags (no -w timeout support).
+  const realFlock = '/usr/bin/flock';
+  f.stub(
+    'flock',
+    [
+      'for arg in "$@"; do',
+      '  case "$arg" in',
+      '    -w|--timeout*) echo "flock: Unknown option" >&2; exit 1 ;;',
+      '  esac',
+      'done',
+      `exec ${fs.existsSync(realFlock) ? realFlock : '/bin/flock'} "$@"`,
+    ].join('\n'),
+  );
   const env = { ...process.env, PATH: f.at('/bin') + ':' + process.env.PATH };
 
   const holder = execFile(

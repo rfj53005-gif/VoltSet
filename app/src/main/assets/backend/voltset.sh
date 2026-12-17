@@ -1596,6 +1596,18 @@ case "$boot" in
     *) die "无法确认启动 ID" ;;
 esac
 
+acquire_shared_lock() {
+    local i=0
+    while [ "$i" -lt 25 ]; do
+        if flock -s -n 9 9>&9; then
+            return 0
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
 mkdir -p "$root" "$persistent"
 chmod 700 "$root" "$persistent"
 exec 9>"$root/lock"
@@ -1604,7 +1616,7 @@ case "$action" in
         flock 9 9>&9 || die "开机自动写入无法获取 Root 锁"
         ;;
     read_power_records|read_auto_restore)
-        flock -s -w 5 9 9>&9 || die "另一项 Root 操作正在进行，请稍后重试"
+        acquire_shared_lock || die "另一项 Root 操作正在进行，请稍后重试"
         ;;
     *)
         flock -n 9 9>&9 || die "另一项 Root 操作正在进行，请稍后重试"
