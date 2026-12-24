@@ -78,6 +78,55 @@
         `
         : '';
 
+    const upd = state.update;
+    const updInfo = upd.info;
+    const updStatus = upd.checking
+      ? '正在检查 GitHub 最新 Release…'
+      : upd.error
+      ? `检查失败：${upd.error}`
+      : updInfo && updInfo.hasUpdate
+      ? `发现新版本 ${updInfo.tagName}`
+      : updInfo
+      ? `当前已是最新版本（${updInfo.tagName}）`
+      : upd.lastCheckedMs
+      ? '尚未发现新版本'
+      : '尚未检查更新';
+    const updTimeStr = upd.lastCheckedMs
+      ? new Date(upd.lastCheckedMs).toLocaleString()
+      : null;
+    const updateCard = `
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <div class="title-sm">版本与更新（GitHub）</div>
+            <div class="muted" style="font-size:12px">当前版本 ${esc(APP_VERSION)} · rfj53005-gif/VoltSet</div>
+          </div>
+          <span class="chip ${updInfo && updInfo.hasUpdate ? 'good' : upd.error ? 'danger' : ''}">${
+            updInfo && updInfo.hasUpdate ? '有新版本' : upd.error ? '异常' : '只读检查'
+          }</span>
+        </div>
+        <div style="font-size:13px">${esc(updStatus)}</div>
+        ${updTimeStr ? `<div class="label-xs">上次检查：${esc(updTimeStr)}</div>` : ''}
+        <div class="muted" style="font-size:12px">已配置 KernelSU 管理器 <code>updateJson</code> 在线更新；仅只读请求 GitHub，不上传任何设备数据。</div>
+        <div class="grid-2">
+          <button type="button" id="autoUpdateToggleBtn">${upd.autoCheck ? '自动检查：已开启' : '自动检查：已关闭'}</button>
+          <button type="button" class="primary" id="checkUpdateBtn" ${upd.checking ? 'disabled' : ''}>${
+            upd.checking ? '检查中…' : '立即检查更新'
+          }</button>
+        </div>
+        <div class="grid-2">
+          ${
+            updInfo && updInfo.hasUpdate
+              ? `<button type="button" class="primary" id="viewUpdateBtn">查看新版本 ${esc(updInfo.tagName)}</button>`
+              : `<button type="button" id="copyReleaseUrlBtn">复制 Releases 链接</button>`
+          }
+          <a class="chip" style="text-align:center;text-decoration:none;padding:8px 10px" href="${esc(
+            updInfo && C.isTrustedReleaseUrl(updInfo.htmlUrl) ? updInfo.htmlUrl : RELEASES_PAGE_URL
+          )}" target="_blank" rel="noopener noreferrer">打开 GitHub Releases</a>
+        </div>
+      </div>
+    `;
+
     return `
       <div class="card">
         <div class="${heroCls}">
@@ -106,7 +155,56 @@
                   : it.status === 'WARN'
                   ? '<span class="chip warn">注意</span>'
                   : '<span class="chip danger">不兼容</span>';
-              return `
+              const upd = state.update;
+    const updInfo = upd.info;
+    const updStatus = upd.checking
+      ? '正在检查 GitHub 最新 Release…'
+      : upd.error
+      ? `检查失败：${upd.error}`
+      : updInfo && updInfo.hasUpdate
+      ? `发现新版本 ${updInfo.tagName}`
+      : updInfo
+      ? `当前已是最新版本（${updInfo.tagName}）`
+      : upd.lastCheckedMs
+      ? '尚未发现新版本'
+      : '尚未检查更新';
+    const updTimeStr = upd.lastCheckedMs
+      ? new Date(upd.lastCheckedMs).toLocaleString()
+      : null;
+    const updateCard = `
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <div class="title-sm">版本与更新（GitHub）</div>
+            <div class="muted" style="font-size:12px">当前版本 ${esc(APP_VERSION)} · rfj53005-gif/VoltSet</div>
+          </div>
+          <span class="chip ${updInfo && updInfo.hasUpdate ? 'good' : upd.error ? 'danger' : ''}">${
+            updInfo && updInfo.hasUpdate ? '有新版本' : upd.error ? '异常' : '只读检查'
+          }</span>
+        </div>
+        <div style="font-size:13px">${esc(updStatus)}</div>
+        ${updTimeStr ? `<div class="label-xs">上次检查：${esc(updTimeStr)}</div>` : ''}
+        <div class="muted" style="font-size:12px">已配置 KernelSU 管理器 <code>updateJson</code> 在线更新；仅只读请求 GitHub，不上传任何设备数据。</div>
+        <div class="grid-2">
+          <button type="button" id="autoUpdateToggleBtn">${upd.autoCheck ? '自动检查：已开启' : '自动检查：已关闭'}</button>
+          <button type="button" class="primary" id="checkUpdateBtn" ${upd.checking ? 'disabled' : ''}>${
+            upd.checking ? '检查中…' : '立即检查更新'
+          }</button>
+        </div>
+        <div class="grid-2">
+          ${
+            updInfo && updInfo.hasUpdate
+              ? `<button type="button" class="primary" id="viewUpdateBtn">查看新版本 ${esc(updInfo.tagName)}</button>`
+              : `<button type="button" id="copyReleaseUrlBtn">复制 Releases 链接</button>`
+          }
+          <a class="chip" style="text-align:center;text-decoration:none;padding:8px 10px" href="${esc(
+            updInfo && C.isTrustedReleaseUrl(updInfo.htmlUrl) ? updInfo.htmlUrl : RELEASES_PAGE_URL
+          )}" target="_blank" rel="noopener noreferrer">打开 GitHub Releases</a>
+        </div>
+      </div>
+    `;
+
+    return `
                 <div class="check-item">
                   <div class="row-between"><span class="title-sm">${esc(it.title)}</span>${b}</div>
                   <div style="font-size:13px;font-weight:600" class="tnum">${esc(it.summary)}</div>
@@ -119,5 +217,6 @@
       </div>
       ${siliconCard}
       ${probeCard}
+      ${updateCard}
     `;
   }

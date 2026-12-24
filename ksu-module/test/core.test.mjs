@@ -894,3 +894,62 @@ test('applyBaselineToSnapshot recomputes estimates, SCMI inference, diff rows, a
     .join('\n');
   assert.throws(() => C.applyBaselineToSnapshot(withoutBaseline, onlyDomain0Csv), /原厂基线缺少完整的 CPU 集群数据/);
 });
+
+test('Release update parser matches Kotlin SemVer, URL allowlist, and digest rules', () => {
+  assert.ok(C.compareSemVer('v0.6.13', '0.6.12') > 0);
+  assert.equal(C.compareSemVer('v0.6.12', '0.6.12 (KSU WebUI)'), 0);
+  assert.ok(C.compareSemVer('v0.6.12', 'v0.6.12-beta.1') > 0);
+  assert.ok(C.compareSemVer('0.6.12-beta.10', '0.6.12-beta.2') > 0);
+  assert.ok(C.compareSemVer('0.6.12-alpha', '0.6.12-beta') < 0);
+  assert.equal(C.compareSemVer('1.2', '1.2.0'), 0);
+  assert.equal(C.compareSemVer('0.6.12+build.1', '0.6.12+build.9'), 0);
+  assert.ok(C.compareSemVer('0.6.11', '0.6.12') < 0);
+
+  assert.equal(C.isTrustedReleaseUrl('https://github.com/rfj53005-gif/VoltSet/releases/tag/v0.6.13'), true);
+  assert.equal(C.isTrustedReleaseUrl('https://objects.githubusercontent.com/github-production-release-asset/1'), true);
+  assert.equal(C.isTrustedReleaseUrl('https://release-assets.githubusercontent.com/asset/1'), true);
+  assert.equal(C.isTrustedReleaseUrl('http://github.com/rfj53005-gif/VoltSet/releases/tag/v0.6.13'), false);
+  assert.equal(C.isTrustedReleaseUrl('https://github.com/evil-org/VoltSet/releases/download/v0.6.13/VoltSet.apk'), false);
+  assert.equal(C.isTrustedReleaseUrl('https://evil.example.com/VoltSet.apk'), false);
+  assert.equal(C.isTrustedReleaseUrl('https://user:pass@github.com/rfj53005-gif/VoltSet/releases/tag/v0.6.13'), false);
+  assert.equal(C.isTrustedReleaseUrl('javascript:alert(1)'), false);
+
+  const digestApk = '5236fcdfcd794431af673f955d444d157efac166d6f9d933e3e42fd20f4ddbb8';
+  const digestZip = '667a61fab4b8fc4e884835f511d8fb1fe331a11b3cadfd3b87e44bb26bd740b9';
+  const payload = JSON.stringify({
+    tag_name: 'v0.6.13',
+    name: 'VoltSet v0.6.13',
+    draft: false,
+    prerelease: false,
+    published_at: '2026-12-25T10:00:00Z',
+    html_url: 'https://github.com/rfj53005-gif/VoltSet/releases/tag/v0.6.13',
+    body: '## 更新\n- 支持检查更新',
+    assets: [
+      { name: 'evil.apk', browser_download_url: 'https://evil.example.com/evil.apk', size: 100 },
+      {
+        name: 'VoltSet-0.6.13.apk',
+        browser_download_url: 'https://github.com/rfj53005-gif/VoltSet/releases/download/v0.6.13/VoltSet-0.6.13.apk',
+        size: 3499122,
+        digest: `sha256:${digestApk.toUpperCase()}`,
+      },
+      {
+        name: 'VoltSet-KSU-v0.6.13.zip',
+        browser_download_url: 'https://github.com/rfj53005-gif/VoltSet/releases/download/v0.6.13/VoltSet-KSU-v0.6.13.zip',
+        size: 909366,
+        digest: `sha256:${digestZip}`,
+      },
+    ],
+  });
+
+  const newer = C.parseGitHubRelease(payload, 'v0.6.12 (KSU WebUI)');
+  assert.equal(newer.hasUpdate, true);
+  assert.equal(newer.tagName, 'v0.6.13');
+  assert.equal(newer.apkAsset.name, 'VoltSet-0.6.13.apk');
+  assert.equal(newer.apkAsset.sha256, digestApk);
+  assert.equal(newer.ksuZipAsset.name, 'VoltSet-KSU-v0.6.13.zip');
+  assert.equal(newer.ksuZipAsset.sha256, digestZip);
+  assert.equal(C.parseGitHubRelease(payload, '0.6.13').hasUpdate, false);
+  assert.equal(C.parseGitHubRelease(payload, '__VOLTSET_VERSION__ (KSU WebUI)').hasUpdate, false);
+  assert.throws(() => C.parseGitHubRelease(JSON.stringify({ tag_name: 'v0.6.13', draft: true }), '0.6.12'), /草稿/);
+  assert.throws(() => C.parseGitHubRelease(JSON.stringify({ tag_name: 'v0.6.13-rc1', prerelease: true }), '0.6.12'), /预发布/);
+});

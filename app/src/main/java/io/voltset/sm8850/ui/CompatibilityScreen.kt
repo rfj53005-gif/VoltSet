@@ -61,6 +61,10 @@ internal fun CompatibilityScreen(
     snapshot: DeviceSnapshot,
     onRefresh: () -> Unit,
     onExportDiagnosticZip: () -> Unit,
+    onToggleAutoCheckUpdates: (Boolean) -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onOpenReleasePage: (String) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -131,6 +135,16 @@ internal fun CompatibilityScreen(
             item(key = "compat_system_probe") {
                 SystemProbeCard(snapshot = snapshot)
             }
+        }
+
+        item(key = "compat_app_update") {
+            AppUpdateCard(
+                state = state,
+                onToggleAutoCheck = onToggleAutoCheckUpdates,
+                onCheckNow = onCheckForUpdates,
+                onOpenDialog = onOpenUpdateDialog,
+                onOpenReleases = onOpenReleasePage,
+            )
         }
 
         item(key = "compat_guide") {

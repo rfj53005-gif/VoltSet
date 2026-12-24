@@ -1385,3 +1385,111 @@ test('WebUI persistSavedPowerRecords routes through write_power_records and show
   assert.equal(errors.length, 1);
   assert.match(toastNode.textContent, /保存功耗记录失败/);
 });
+
+test('module.prop updateJson matches update.json and version.properties', () => {
+  const prop = fs.readFileSync(new URL('../module.prop', import.meta.url), 'utf8');
+  assert.match(prop, /^updateJson=https:\/\/raw\.githubusercontent\.com\/rfj53005-gif\/VoltSet\/main\/update\.json$/m);
+
+  const verProps = fs.readFileSync(new URL('../../version.properties', import.meta.url), 'utf8');
+  const versionName = verProps.match(/^versionName=(.+)$/m)?.[1]?.trim();
+  const versionCode = Number(verProps.match(/^versionCode=(\d+)$/m)?.[1]);
+  const updateJson = JSON.parse(fs.readFileSync(new URL('../../update.json', import.meta.url), 'utf8'));
+  assert.equal(updateJson.version, `v${versionName}`);
+  assert.equal(updateJson.versionCode, versionCode);
+  assert.equal(C.isTrustedReleaseUrl(updateJson.zipUrl), true);
+  assert.match(updateJson.changelog, /^https:\/\/raw\.githubusercontent\.com\/rfj53005-gif\/VoltSet\//);
+});
+
+test('WebUI update check respects autoCheck toggle, renders banner, and persists dismiss state', async () => {
+  const runWebUi = async (initialStorage, mockFetch) => {
+    const storage = new Map(Object.entries(initialStorage));
+    const localStorage = {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    };
+    const toastNode = { textContent: '', classList: { toggle() {}, add() {}, remove() {} } };
+    const mainNode = { innerHTML: '' };
+    const modalNode = { innerHTML: '' };
+    const node = () => ({ textContent: '', classList: { toggle() {}, add() {}, remove() {} } });
+    const nodes = new Map([
+      ['toast', toastNode],
+      ['refreshBtn', node()],
+      ['modalBackdrop', node()],
+      ['modalContent', modalNode],
+      ['modalCancel', node()],
+      ['modalConfirm', node()],
+      ['mainContent', mainNode],
+    ]);
+    const document = { getElementById: (id) => nodes.get(id), querySelectorAll: () => [], addEventListener() {} };
+    const window = { VoltSetCore: C, addEventListener() {}, ksu: { exec(_c, _o, cb) { window[cb](0, '', ''); } } };
+    const patchedApp = app
+      .replaceAll('__VOLTSET_VERSION__', 'v0.6.12')
+      .replace('  refresh();\n})();', '  window.testPage = { state, checkForUpdates, render, saveUpdatePrefs };\n})();');
+    vm.runInNewContext(patchedApp, {
+      document,
+      window,
+      localStorage,
+      fetch: mockFetch,
+      btoa,
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      performance,
+    });
+    return { page: window.testPage, storage, mainNode, modalNode, toastNode };
+  };
+
+  let fetchCalls = 0;
+  const fakeRelease = JSON.stringify({
+    tag_name: 'v0.6.13',
+    name: 'VoltSet v0.6.13',
+    draft: false,
+    prerelease: false,
+    html_url: 'https://github.com/rfj53005-gif/VoltSet/releases/tag/v0.6.13',
+    body: 'Update notes',
+    assets: [
+      {
+        name: 'VoltSet-KSU-v0.6.13.zip',
+        browser_download_url: 'https://github.com/rfj53005-gif/VoltSet/releases/download/v0.6.13/VoltSet-KSU-v0.6.13.zip',
+        size: 1000,
+      },
+    ],
+  });
+  const mockFetch = async () => {
+    fetchCalls++;
+    return { ok: true, status: 200, text: async () => fakeRelease };
+  };
+
+  // Disabled autoCheck must send zero fetch calls on startup.
+  const disabled = await runWebUi(
+    { voltset_ksu_update_prefs_v1: JSON.stringify({ autoCheck: false, lastCheckedMs: null, dismissedTag: null }) },
+    mockFetch,
+  );
+  assert.equal(fetchCalls, 0);
+
+  // Manual check detects v0.6.13, opens modal, and renders banner once snapshot exists.
+  disabled.page.state.snapshot = {
+    socModel: 'SM8850',
+    deviceModel: 'test',
+    kernelRelease: '6.12',
+    pageSizeBytes: 4096,
+    systemProbe: null,
+    compatibility: { level: 'COMPATIBLE', headline: 'ok', subheadline: '', passedCount: 1, totalCount: 1, items: [] },
+  };
+  disabled.page.state.tab = 'compat';
+  await disabled.page.checkForUpdates(true);
+  assert.equal(fetchCalls, 1);
+  assert.equal(disabled.page.state.update.info.tagName, 'v0.6.13');
+  assert.match(disabled.modalNode.innerHTML, /发现新版本 v0\.6\.13/);
+  assert.match(disabled.mainNode.innerHTML, /发现新版本 v0\.6\.13/);
+  assert.match(disabled.mainNode.innerHTML, /版本与更新（GitHub）/);
+
+  // Dismissing tag suppresses banner.
+  disabled.page.state.update.dismissedTag = 'v0.6.13';
+  disabled.page.saveUpdatePrefs();
+  disabled.page.render();
+  assert.doesNotMatch(disabled.mainNode.innerHTML, /id="dismissUpdateBtn"/);
+  assert.match(disabled.storage.get('voltset_ksu_update_prefs_v1'), /"dismissedTag":"v0\.6\.13"/);
+});

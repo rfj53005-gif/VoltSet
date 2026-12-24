@@ -10,6 +10,10 @@
   const AUTO_RESTORE_CONF = '/data/adb/voltset/persistent/auto-restore.conf';
   const AUTO_RESTORE_STATUS = '/data/adb/voltset/persistent/auto-restore.status';
   const LOCAL_STORAGE_KEY = 'voltset_ksu_power_records_v1';
+  const UPDATE_PREFS_KEY = 'voltset_ksu_update_prefs_v1';
+  const UPDATE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+  const LATEST_RELEASE_API_URL = 'https://api.github.com/repos/rfj53005-gif/VoltSet/releases/latest';
+  const RELEASES_PAGE_URL = 'https://github.com/rfj53005-gif/VoltSet/releases';
   const CHUNK_SIZE = 65536;
   const MAX_STATUS_BASE64_BYTES = 16 * 1024 * 1024;
 
@@ -32,6 +36,14 @@
     savedPowerRecords: {},
     qptLastSample: null,
     qptIntervals: [],
+    update: {
+      autoCheck: true,
+      checking: false,
+      info: null,
+      error: null,
+      dismissedTag: null,
+      lastCheckedMs: null,
+    },
   };
 
   let execSeq = 0;
@@ -468,6 +480,90 @@
     const synced = await persistSavedPowerRecords(next);
     if (synced) showToast(`已记录 Set ${setId} CPU 均功耗：${rec.avgCpuTotalMw} mW`);
     render();
+  }
+
+  function loadUpdatePrefs() {
+    try {
+      const raw = localStorage.getItem(UPDATE_PREFS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.autoCheck === 'boolean') state.update.autoCheck = parsed.autoCheck;
+        if (typeof parsed.lastCheckedMs === 'number' && Number.isFinite(parsed.lastCheckedMs)) {
+          state.update.lastCheckedMs = parsed.lastCheckedMs;
+        }
+        if (typeof parsed.dismissedTag === 'string' && parsed.dismissedTag) {
+          state.update.dismissedTag = parsed.dismissedTag;
+        }
+      }
+    } catch (_) {}
+  }
+
+  function saveUpdatePrefs() {
+    try {
+      localStorage.setItem(
+        UPDATE_PREFS_KEY,
+        JSON.stringify({
+          autoCheck: state.update.autoCheck,
+          lastCheckedMs: state.update.lastCheckedMs,
+          dismissedTag: state.update.dismissedTag,
+        })
+      );
+    } catch (_) {}
+  }
+
+  async function checkForUpdates(manual = false) {
+    if (state.update.checking) return;
+    if (typeof fetch !== 'function') {
+      if (manual) {
+        state.update.error = '当前 WebView 环境不支持 fetch 请求';
+        showToast(state.update.error);
+        render();
+      }
+      return;
+    }
+    state.update.checking = true;
+    if (manual) state.update.error = null;
+    render();
+    try {
+      const res = await fetch(LATEST_RELEASE_API_URL, {
+        method: 'GET',
+        headers: { Accept: 'application/vnd.github+json' },
+        cache: 'no-store',
+      });
+      if (res.status === 403 || res.status === 429) {
+        throw new Error(`GitHub API 请求频率受限（HTTP ${res.status}），请稍后再试`);
+      }
+      if (!res.ok) {
+        throw new Error(`检查更新失败（HTTP ${res.status}）`);
+      }
+      const text = await res.text();
+      const info = C.parseGitHubRelease(text, APP_VERSION);
+      state.update.info = info;
+      state.update.error = null;
+      state.update.lastCheckedMs = Date.now();
+      saveUpdatePrefs();
+      if (manual) {
+        if (info.hasUpdate) openUpdateModal();
+        else showToast(`当前已是最新版本 ${info.tagName}`);
+      }
+    } catch (err) {
+      const msg = err && err.message ? err.message : '检查更新失败';
+      state.update.error = msg;
+      if (manual) showToast(`检查更新失败：${msg}`);
+    } finally {
+      state.update.checking = false;
+      render();
+    }
+  }
+
+  function maybeAutoCheckUpdates() {
+    if (!state.update.autoCheck || typeof fetch !== 'function') return;
+    const now = Date.now();
+    const last = state.update.lastCheckedMs;
+    if (last === null || now - last >= UPDATE_COOLDOWN_MS || now < last) {
+      void checkForUpdates(false);
+    }
   }
 
   // ---- Modals & Set Actions ----
@@ -1590,6 +1686,55 @@
         `
         : '';
 
+    const upd = state.update;
+    const updInfo = upd.info;
+    const updStatus = upd.checking
+      ? '正在检查 GitHub 最新 Release…'
+      : upd.error
+      ? `检查失败：${upd.error}`
+      : updInfo && updInfo.hasUpdate
+      ? `发现新版本 ${updInfo.tagName}`
+      : updInfo
+      ? `当前已是最新版本（${updInfo.tagName}）`
+      : upd.lastCheckedMs
+      ? '尚未发现新版本'
+      : '尚未检查更新';
+    const updTimeStr = upd.lastCheckedMs
+      ? new Date(upd.lastCheckedMs).toLocaleString()
+      : null;
+    const updateCard = `
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <div class="title-sm">版本与更新（GitHub）</div>
+            <div class="muted" style="font-size:12px">当前版本 ${esc(APP_VERSION)} · rfj53005-gif/VoltSet</div>
+          </div>
+          <span class="chip ${updInfo && updInfo.hasUpdate ? 'good' : upd.error ? 'danger' : ''}">${
+            updInfo && updInfo.hasUpdate ? '有新版本' : upd.error ? '异常' : '只读检查'
+          }</span>
+        </div>
+        <div style="font-size:13px">${esc(updStatus)}</div>
+        ${updTimeStr ? `<div class="label-xs">上次检查：${esc(updTimeStr)}</div>` : ''}
+        <div class="muted" style="font-size:12px">已配置 KernelSU 管理器 <code>updateJson</code> 在线更新；仅只读请求 GitHub，不上传任何设备数据。</div>
+        <div class="grid-2">
+          <button type="button" id="autoUpdateToggleBtn">${upd.autoCheck ? '自动检查：已开启' : '自动检查：已关闭'}</button>
+          <button type="button" class="primary" id="checkUpdateBtn" ${upd.checking ? 'disabled' : ''}>${
+            upd.checking ? '检查中…' : '立即检查更新'
+          }</button>
+        </div>
+        <div class="grid-2">
+          ${
+            updInfo && updInfo.hasUpdate
+              ? `<button type="button" class="primary" id="viewUpdateBtn">查看新版本 ${esc(updInfo.tagName)}</button>`
+              : `<button type="button" id="copyReleaseUrlBtn">复制 Releases 链接</button>`
+          }
+          <a class="chip" style="text-align:center;text-decoration:none;padding:8px 10px" href="${esc(
+            updInfo && C.isTrustedReleaseUrl(updInfo.htmlUrl) ? updInfo.htmlUrl : RELEASES_PAGE_URL
+          )}" target="_blank" rel="noopener noreferrer">打开 GitHub Releases</a>
+        </div>
+      </div>
+    `;
+
     return `
       <div class="card">
         <div class="${heroCls}">
@@ -1618,7 +1763,56 @@
                   : it.status === 'WARN'
                   ? '<span class="chip warn">注意</span>'
                   : '<span class="chip danger">不兼容</span>';
-              return `
+              const upd = state.update;
+    const updInfo = upd.info;
+    const updStatus = upd.checking
+      ? '正在检查 GitHub 最新 Release…'
+      : upd.error
+      ? `检查失败：${upd.error}`
+      : updInfo && updInfo.hasUpdate
+      ? `发现新版本 ${updInfo.tagName}`
+      : updInfo
+      ? `当前已是最新版本（${updInfo.tagName}）`
+      : upd.lastCheckedMs
+      ? '尚未发现新版本'
+      : '尚未检查更新';
+    const updTimeStr = upd.lastCheckedMs
+      ? new Date(upd.lastCheckedMs).toLocaleString()
+      : null;
+    const updateCard = `
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <div class="title-sm">版本与更新（GitHub）</div>
+            <div class="muted" style="font-size:12px">当前版本 ${esc(APP_VERSION)} · rfj53005-gif/VoltSet</div>
+          </div>
+          <span class="chip ${updInfo && updInfo.hasUpdate ? 'good' : upd.error ? 'danger' : ''}">${
+            updInfo && updInfo.hasUpdate ? '有新版本' : upd.error ? '异常' : '只读检查'
+          }</span>
+        </div>
+        <div style="font-size:13px">${esc(updStatus)}</div>
+        ${updTimeStr ? `<div class="label-xs">上次检查：${esc(updTimeStr)}</div>` : ''}
+        <div class="muted" style="font-size:12px">已配置 KernelSU 管理器 <code>updateJson</code> 在线更新；仅只读请求 GitHub，不上传任何设备数据。</div>
+        <div class="grid-2">
+          <button type="button" id="autoUpdateToggleBtn">${upd.autoCheck ? '自动检查：已开启' : '自动检查：已关闭'}</button>
+          <button type="button" class="primary" id="checkUpdateBtn" ${upd.checking ? 'disabled' : ''}>${
+            upd.checking ? '检查中…' : '立即检查更新'
+          }</button>
+        </div>
+        <div class="grid-2">
+          ${
+            updInfo && updInfo.hasUpdate
+              ? `<button type="button" class="primary" id="viewUpdateBtn">查看新版本 ${esc(updInfo.tagName)}</button>`
+              : `<button type="button" id="copyReleaseUrlBtn">复制 Releases 链接</button>`
+          }
+          <a class="chip" style="text-align:center;text-decoration:none;padding:8px 10px" href="${esc(
+            updInfo && C.isTrustedReleaseUrl(updInfo.htmlUrl) ? updInfo.htmlUrl : RELEASES_PAGE_URL
+          )}" target="_blank" rel="noopener noreferrer">打开 GitHub Releases</a>
+        </div>
+      </div>
+    `;
+
+    return `
                 <div class="check-item">
                   <div class="row-between"><span class="title-sm">${esc(it.title)}</span>${b}</div>
                   <div style="font-size:13px;font-weight:600" class="tnum">${esc(it.summary)}</div>
@@ -1631,6 +1825,7 @@
       </div>
       ${siliconCard}
       ${probeCard}
+      ${updateCard}
     `;
   }
 
@@ -1672,6 +1867,11 @@
     }
 
     const controlsEnabled = !busy && !state.error;
+    const updInfo = state.update.info;
+    const updateBanner =
+      updInfo && updInfo.hasUpdate && updInfo.tagName !== state.update.dismissedTag
+        ? `<div class="banner good row-between"><span>发现新版本 ${esc(updInfo.tagName)}</span><div style="display:flex;gap:6px"><button type="button" id="dismissUpdateBtn">忽略</button><button type="button" class="primary" id="viewUpdateBannerBtn">查看</button></div></div>`
+        : '';
     const errorBanner = state.error
       ? `<div class="banner danger row-between"><span>显示上次读数 · ${esc(state.error)}</span><button type="button" id="bannerRetryBtn">重试</button></div>`
       : '';
@@ -1682,7 +1882,7 @@
     else if (state.tab === 'voltage') bodyHtml = renderVoltageTab(snap, controlsEnabled);
     else bodyHtml = renderCompatTab(snap);
 
-    main.innerHTML = errorBanner + bodyHtml;
+    main.innerHTML = updateBanner + errorBanner + bodyHtml;
     bindInteractions();
     updateQptDisplay();
   }
@@ -1855,6 +2055,84 @@
         copyText(C.formatTextReport(snap, APP_VERSION), '已复制设备兼容性报告到剪贴板');
       };
     }
+
+    const checkUpdBtn = document.getElementById('checkUpdateBtn');
+    if (checkUpdBtn) checkUpdBtn.onclick = () => checkForUpdates(true);
+    const autoUpdBtn = document.getElementById('autoUpdateToggleBtn');
+    if (autoUpdBtn) {
+      autoUpdBtn.onclick = () => {
+        state.update.autoCheck = !state.update.autoCheck;
+        saveUpdatePrefs();
+        showToast(state.update.autoCheck ? '已开启自动检查更新（24 小时冷却）' : '已关闭自动检查更新');
+        render();
+      };
+    }
+    const viewUpdBtn = document.getElementById('viewUpdateBtn');
+    if (viewUpdBtn) viewUpdBtn.onclick = openUpdateModal;
+    const viewUpdBannerBtn = document.getElementById('viewUpdateBannerBtn');
+    if (viewUpdBannerBtn) viewUpdBannerBtn.onclick = openUpdateModal;
+    const dismissUpdBtn = document.getElementById('dismissUpdateBtn');
+    if (dismissUpdBtn && state.update.info) {
+      dismissUpdBtn.onclick = () => {
+        state.update.dismissedTag = state.update.info.tagName;
+        saveUpdatePrefs();
+        render();
+      };
+    }
+    const copyRelUrlBtn = document.getElementById('copyReleaseUrlBtn');
+    if (copyRelUrlBtn) {
+      copyRelUrlBtn.onclick = () => {
+        const url =
+          state.update.info && C.isTrustedReleaseUrl(state.update.info.htmlUrl)
+            ? state.update.info.htmlUrl
+            : RELEASES_PAGE_URL;
+        copyText(url, '已复制 GitHub Releases 链接');
+      };
+    }
+  }
+
+  function openUpdateModal() {
+    const info = state.update.info;
+    if (!info) return;
+    const modal = document.getElementById('modalContent');
+    if (!modal) return;
+    const safeUrl = C.isTrustedReleaseUrl(info.htmlUrl) ? info.htmlUrl : RELEASES_PAGE_URL;
+    const zipLine = info.ksuZipAsset
+      ? `<div class="label-xs mono">KSU 模块包：${esc(info.ksuZipAsset.name)}${
+          info.ksuZipAsset.sha256 ? ` · SHA-256 ${esc(info.ksuZipAsset.sha256.slice(0, 16))}…` : ''
+        }</div>`
+      : '';
+    modal.innerHTML = `
+      <div class="title-md">发现新版本 ${esc(info.tagName)}</div>
+      <div style="font-size:13px;font-weight:600">当前 ${esc(APP_VERSION)} → 最新 ${esc(info.tagName)}</div>
+      ${zipLine}
+      <div class="subbox" style="max-height:220px;overflow:auto;white-space:pre-wrap;font-size:12px">${esc(
+        info.body || '无详细更新日志，请前往 GitHub Release 页面查看。'
+      )}</div>
+      <div class="muted" style="font-size:12px">KernelSU 管理器已支持通过 <code>updateJson</code> 直接在线更新本模块。</div>
+      <div class="row-between" style="justify-content:flex-end;gap:8px;flex-wrap:wrap">
+        <button id="modalDismissUpdate" type="button">忽略此版本</button>
+        <button id="modalCopyRelease" type="button">复制链接</button>
+        <a id="modalOpenRelease" class="primary" style="text-decoration:none;padding:8px 12px;border-radius:10px" href="${esc(
+          safeUrl
+        )}" target="_blank" rel="noopener noreferrer">打开 Release</a>
+        <button id="modalCloseUpdate" type="button">关闭</button>
+      </div>
+    `;
+    openModal();
+    const closeBtn = document.getElementById('modalCloseUpdate');
+    if (closeBtn) closeBtn.onclick = closeModal;
+    const dismissBtn = document.getElementById('modalDismissUpdate');
+    if (dismissBtn) {
+      dismissBtn.onclick = () => {
+        state.update.dismissedTag = info.tagName;
+        saveUpdatePrefs();
+        closeModal();
+        render();
+      };
+    }
+    const copyBtn = document.getElementById('modalCopyRelease');
+    if (copyBtn) copyBtn.onclick = () => copyText(safeUrl, '已复制 Release 链接');
   }
 
   async function copyText(text, successMsg) {
@@ -1896,6 +2174,8 @@
     if (document.hidden) stopQptMonitor();
   });
   window.addEventListener('pagehide', stopQptMonitor);
+  loadUpdatePrefs();
+  maybeAutoCheckUpdates();
 
   refresh();
 })();

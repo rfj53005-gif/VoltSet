@@ -6,6 +6,10 @@
   const AUTO_RESTORE_CONF = '/data/adb/voltset/persistent/auto-restore.conf';
   const AUTO_RESTORE_STATUS = '/data/adb/voltset/persistent/auto-restore.status';
   const LOCAL_STORAGE_KEY = 'voltset_ksu_power_records_v1';
+  const UPDATE_PREFS_KEY = 'voltset_ksu_update_prefs_v1';
+  const UPDATE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+  const LATEST_RELEASE_API_URL = 'https://api.github.com/repos/rfj53005-gif/VoltSet/releases/latest';
+  const RELEASES_PAGE_URL = 'https://github.com/rfj53005-gif/VoltSet/releases';
   const CHUNK_SIZE = 65536;
   const MAX_STATUS_BASE64_BYTES = 16 * 1024 * 1024;
 
@@ -28,6 +32,14 @@
     savedPowerRecords: {},
     qptLastSample: null,
     qptIntervals: [],
+    update: {
+      autoCheck: true,
+      checking: false,
+      info: null,
+      error: null,
+      dismissedTag: null,
+      lastCheckedMs: null,
+    },
   };
 
   let execSeq = 0;

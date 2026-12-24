@@ -78,6 +78,14 @@ internal fun VoltSetApp(
     onStartCpuStress: (CpuStressMode, Int) -> Unit,
     onStopCpuStress: () -> Unit,
     onExportDiagnosticZip: (Uri) -> Unit,
+    onToggleAutoCheckUpdates: (Boolean) -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onDismissUpdateDialog: () -> Unit,
+    onDismissUpdateBanner: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
+    onCancelUpdateDownload: () -> Unit,
+    onOpenReleasePage: (String) -> Unit,
     onShowMessage: (String) -> Unit,
     onConsumeSnackbar: () -> Unit,
 ) {
@@ -204,6 +212,14 @@ internal fun VoltSetApp(
 
             snap != null -> {
                 Column(Modifier.fillMaxSize().padding(innerPadding)) {
+                    val upd = state.updateInfo
+                    if (state.showUpdateBanner && upd != null) {
+                        UpdateAvailableBanner(
+                            info = upd,
+                            onOpenDialog = onOpenUpdateDialog,
+                            onDismiss = onDismissUpdateBanner,
+                        )
+                    }
                     state.error?.let { SnapshotErrorBanner(it, onRefresh) }
                     tabs.SaveableStateProvider(state.selectedTab.name) {
                         when (state.selectedTab) {
@@ -240,6 +256,10 @@ internal fun VoltSetApp(
                                     val device = snap.deviceName.replace(Regex("[^A-Za-z0-9._-]"), "_")
                                     diagZipOutput.launch("VoltSet-diag-$device.zip")
                                 },
+                                onToggleAutoCheckUpdates = onToggleAutoCheckUpdates,
+                                onCheckForUpdates = onCheckForUpdates,
+                                onOpenUpdateDialog = onOpenUpdateDialog,
+                                onOpenReleasePage = onOpenReleasePage,
                                 onShowMessage = onShowMessage,
                             )
                             VoltSetTab.GPU -> Unit
@@ -266,6 +286,17 @@ internal fun VoltSetApp(
             snapshot = snap,
             onConfirm = onConfirmReboot,
             onDismiss = onDismissRebootConfirm,
+        )
+    }
+
+    if (state.showUpdateDialog && state.updateInfo != null) {
+        UpdateReleaseDialog(
+            state = state,
+            onDownloadAndInstall = onDownloadAndInstallUpdate,
+            onCancelDownload = onCancelUpdateDownload,
+            onOpenBrowser = onOpenReleasePage,
+            onDismissBanner = onDismissUpdateBanner,
+            onDismiss = onDismissUpdateDialog,
         )
     }
 }

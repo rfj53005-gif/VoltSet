@@ -411,3 +411,87 @@
     if (synced) showToast(`已记录 Set ${setId} CPU 均功耗：${rec.avgCpuTotalMw} mW`);
     render();
   }
+
+  function loadUpdatePrefs() {
+    try {
+      const raw = localStorage.getItem(UPDATE_PREFS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.autoCheck === 'boolean') state.update.autoCheck = parsed.autoCheck;
+        if (typeof parsed.lastCheckedMs === 'number' && Number.isFinite(parsed.lastCheckedMs)) {
+          state.update.lastCheckedMs = parsed.lastCheckedMs;
+        }
+        if (typeof parsed.dismissedTag === 'string' && parsed.dismissedTag) {
+          state.update.dismissedTag = parsed.dismissedTag;
+        }
+      }
+    } catch (_) {}
+  }
+
+  function saveUpdatePrefs() {
+    try {
+      localStorage.setItem(
+        UPDATE_PREFS_KEY,
+        JSON.stringify({
+          autoCheck: state.update.autoCheck,
+          lastCheckedMs: state.update.lastCheckedMs,
+          dismissedTag: state.update.dismissedTag,
+        })
+      );
+    } catch (_) {}
+  }
+
+  async function checkForUpdates(manual = false) {
+    if (state.update.checking) return;
+    if (typeof fetch !== 'function') {
+      if (manual) {
+        state.update.error = '当前 WebView 环境不支持 fetch 请求';
+        showToast(state.update.error);
+        render();
+      }
+      return;
+    }
+    state.update.checking = true;
+    if (manual) state.update.error = null;
+    render();
+    try {
+      const res = await fetch(LATEST_RELEASE_API_URL, {
+        method: 'GET',
+        headers: { Accept: 'application/vnd.github+json' },
+        cache: 'no-store',
+      });
+      if (res.status === 403 || res.status === 429) {
+        throw new Error(`GitHub API 请求频率受限（HTTP ${res.status}），请稍后再试`);
+      }
+      if (!res.ok) {
+        throw new Error(`检查更新失败（HTTP ${res.status}）`);
+      }
+      const text = await res.text();
+      const info = C.parseGitHubRelease(text, APP_VERSION);
+      state.update.info = info;
+      state.update.error = null;
+      state.update.lastCheckedMs = Date.now();
+      saveUpdatePrefs();
+      if (manual) {
+        if (info.hasUpdate) openUpdateModal();
+        else showToast(`当前已是最新版本 ${info.tagName}`);
+      }
+    } catch (err) {
+      const msg = err && err.message ? err.message : '检查更新失败';
+      state.update.error = msg;
+      if (manual) showToast(`检查更新失败：${msg}`);
+    } finally {
+      state.update.checking = false;
+      render();
+    }
+  }
+
+  function maybeAutoCheckUpdates() {
+    if (!state.update.autoCheck || typeof fetch !== 'function') return;
+    const now = Date.now();
+    const last = state.update.lastCheckedMs;
+    if (last === null || now - last >= UPDATE_COOLDOWN_MS || now < last) {
+      void checkForUpdates(false);
+    }
+  }

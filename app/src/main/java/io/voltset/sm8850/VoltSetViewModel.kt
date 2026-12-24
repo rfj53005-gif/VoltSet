@@ -19,10 +19,12 @@ import io.voltset.sm8850.core.LiveRailVoltages
 import io.voltset.sm8850.core.QptInstantPower
 import io.voltset.sm8850.core.QptPowerParser
 import io.voltset.sm8850.core.QptSessionStats
+import io.voltset.sm8850.core.ReleaseUpdateInfo
 import io.voltset.sm8850.core.SavedSetPowerRecord
 import io.voltset.sm8850.core.ScmiPlanParser
 import io.voltset.sm8850.core.VoltageSetProfile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -71,9 +73,23 @@ internal data class VoltSetUiState(
     val cpuStressAvgPowerMw: Double? = null,
     val cpuStressAvgCpu0Mhz: Int? = null,
     val cpuStressAvgCpu1Mhz: Int? = null,
+    val appVersionName: String = "",
+    val autoCheckUpdates: Boolean = true,
+    val updateChecking: Boolean = false,
+    val updateInfo: ReleaseUpdateInfo? = null,
+    val updateError: String? = null,
+    val updateLastCheckedMs: Long? = null,
+    val updateBannerDismissedTag: String? = null,
+    val showUpdateDialog: Boolean = false,
+    val updateDownloading: Boolean = false,
+    val updateDownloadProgress: Int? = null,
+    val updateDownloadedApkPath: String? = null,
+    val updateDownloadError: String? = null,
 ) {
     val busy: Boolean get() = loading || busyAction != null
     val controlsEnabled: Boolean get() = snapshot != null && !busy && error == null
+    val showUpdateBanner: Boolean
+        get() = updateInfo?.hasUpdate == true && updateInfo.tagName != updateBannerDismissedTag
 
     val powerRecordSetIndex: Int?
         get() = if (controlsEnabled && snapshot?.cdtStatus?.key7Enabled == false) {
@@ -103,17 +119,29 @@ internal data class VoltSetUiState(
 
 internal class VoltSetViewModel(application: Application) : AndroidViewModel(application) {
     private val backend = RootBackend(application.applicationContext)
+    private val updateManager = UpdateManager(application.applicationContext)
     private val powerRecords = PowerRecordRepository(application.applicationContext, backend)
     private val stressController = CpuStressController(application.applicationContext)
     private val _state = MutableStateFlow(VoltSetUiState())
     val state: StateFlow<VoltSetUiState> = _state.asStateFlow()
 
     private var lastSuccessfulRefreshMs: Long? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
 
     init {
         val loaded = powerRecords.loadLocal()
-        if (loaded.isNotEmpty()) {
-            _state.update { it.copy(savedPowerRecords = loaded) }
+        _state.update {
+            it.copy(
+                savedPowerRecords = if (loaded.isNotEmpty()) loaded else it.savedPowerRecords,
+                appVersionName = updateManager.currentVersionName(),
+                autoCheckUpdates = updateManager.autoCheckEnabled,
+                updateLastCheckedMs = updateManager.lastCheckedMs,
+                updateBannerDismissedTag = updateManager.dismissedTag,
+            )
+        }
+        if (updateManager.shouldAutoCheck(System.currentTimeMillis())) {
+            checkForUpdates(manual = false)
         }
         viewModelScope.launch {
             LiveTelemetryHub.state.collect { telemetry ->
@@ -568,6 +596,161 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        updateManager.autoCheckEnabled = enabled
+        _state.update { it.copy(autoCheckUpdates = enabled) }
+    }
+
+    fun checkForUpdates(manual: Boolean) {
+        if (updateCheckJob?.isActive == true || _state.value.updateChecking) return
+        _state.update {
+            it.copy(
+                updateChecking = true,
+                updateError = if (manual) null else it.updateError,
+            )
+        }
+        updateCheckJob = viewModelScope.launch {
+            val result = updateManager.checkLatestRelease()
+            result.onSuccess { info ->
+                val existingApk = updateManager.existingApkForTag(info.tagName)?.absolutePath
+                _state.update { current ->
+                    current.copy(
+                        updateChecking = false,
+                        updateInfo = info,
+                        updateError = null,
+                        updateLastCheckedMs = updateManager.lastCheckedMs,
+                        updateDownloadedApkPath = existingApk,
+                        updateDownloadError = null,
+                        showUpdateDialog = if (manual && info.hasUpdate) true else current.showUpdateDialog,
+                        snackbarMessage = if (manual && !info.hasUpdate) {
+                            "当前已是最新版本 ${info.tagName}"
+                        } else {
+                            current.snackbarMessage
+                        },
+                    )
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "检查更新失败"
+                _state.update { current ->
+                    current.copy(
+                        updateChecking = false,
+                        updateError = msg,
+                        snackbarMessage = if (manual) "检查更新失败：$msg" else current.snackbarMessage,
+                    )
+                }
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        if (_state.value.updateInfo != null) {
+            _state.update { it.copy(showUpdateDialog = true, updateDownloadError = null) }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_state.value.updateDownloading) return
+        _state.update { it.copy(showUpdateDialog = false) }
+    }
+
+    fun dismissUpdateBanner() {
+        val tag = _state.value.updateInfo?.tagName ?: return
+        updateManager.dismissedTag = tag
+        _state.update { it.copy(updateBannerDismissedTag = tag) }
+    }
+
+    fun startApkDownloadAndInstall() {
+        val current = _state.value
+        val info = current.updateInfo ?: return
+        val apk = info.apkAsset ?: run {
+            openReleasePage(info.htmlUrl)
+            return
+        }
+        if (current.updateDownloading) return
+        val existing = updateManager.existingApkForTag(info.tagName)
+        if (existing != null) {
+            launchInstallOrSettings(existing)
+            return
+        }
+        _state.update {
+            it.copy(
+                updateDownloading = true,
+                updateDownloadProgress = 0,
+                updateDownloadError = null,
+            )
+        }
+        updateDownloadJob = viewModelScope.launch {
+            val result = updateManager.downloadAndVerifyApk(apk, info.tagName) { pct ->
+                _state.update { it.copy(updateDownloadProgress = pct) }
+            }
+            result.onSuccess { file ->
+                _state.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateDownloadProgress = 100,
+                        updateDownloadedApkPath = file.absolutePath,
+                        updateDownloadError = null,
+                    )
+                }
+                launchInstallOrSettings(file)
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateDownloadProgress = null,
+                        updateDownloadError = err.message ?: "下载或校验安装包失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelApkDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _state.update {
+            it.copy(
+                updateDownloading = false,
+                updateDownloadProgress = null,
+                updateDownloadError = "已取消下载",
+            )
+        }
+    }
+
+    fun openReleasePage(url: String) {
+        val intent = updateManager.createOpenUrlIntent(url) ?: run {
+            showMessage("无效或不受信任的 Release 链接")
+            return
+        }
+        runCatching {
+            getApplication<Application>().startActivity(intent)
+        }.onFailure {
+            showMessage("未找到可打开链接的浏览器")
+        }
+    }
+
+    private fun launchInstallOrSettings(apkFile: java.io.File) {
+        val app = getApplication<Application>()
+        if (!updateManager.canRequestPackageInstalls()) {
+            _state.update {
+                it.copy(
+                    snackbarMessage = "请先允许 VoltSet 安装未知应用，授权后再次点击「立即安装」",
+                )
+            }
+            runCatching {
+                app.startActivity(updateManager.createUnknownSourcesIntent())
+            }
+            return
+        }
+        runCatching {
+            app.startActivity(updateManager.createInstallIntent(apkFile))
+        }.onFailure { err ->
+            _state.update {
+                it.copy(updateDownloadError = err.message ?: "无法拉起系统安装器")
+            }
+        }
+    }
+
     fun showMessage(message: String) {
         _state.update { it.copy(snackbarMessage = message) }
     }
@@ -577,6 +760,8 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
     }
 
     override fun onCleared() {
+        updateCheckJob?.cancel()
+        updateDownloadJob?.cancel()
         stopCpuStress()
         stopQptMonitor()
         super.onCleared()

@@ -36,6 +36,11 @@
     }
 
     const controlsEnabled = !busy && !state.error;
+    const updInfo = state.update.info;
+    const updateBanner =
+      updInfo && updInfo.hasUpdate && updInfo.tagName !== state.update.dismissedTag
+        ? `<div class="banner good row-between"><span>发现新版本 ${esc(updInfo.tagName)}</span><div style="display:flex;gap:6px"><button type="button" id="dismissUpdateBtn">忽略</button><button type="button" class="primary" id="viewUpdateBannerBtn">查看</button></div></div>`
+        : '';
     const errorBanner = state.error
       ? `<div class="banner danger row-between"><span>显示上次读数 · ${esc(state.error)}</span><button type="button" id="bannerRetryBtn">重试</button></div>`
       : '';
@@ -46,7 +51,7 @@
     else if (state.tab === 'voltage') bodyHtml = renderVoltageTab(snap, controlsEnabled);
     else bodyHtml = renderCompatTab(snap);
 
-    main.innerHTML = errorBanner + bodyHtml;
+    main.innerHTML = updateBanner + errorBanner + bodyHtml;
     bindInteractions();
     updateQptDisplay();
   }
@@ -219,6 +224,84 @@
         copyText(C.formatTextReport(snap, APP_VERSION), '已复制设备兼容性报告到剪贴板');
       };
     }
+
+    const checkUpdBtn = document.getElementById('checkUpdateBtn');
+    if (checkUpdBtn) checkUpdBtn.onclick = () => checkForUpdates(true);
+    const autoUpdBtn = document.getElementById('autoUpdateToggleBtn');
+    if (autoUpdBtn) {
+      autoUpdBtn.onclick = () => {
+        state.update.autoCheck = !state.update.autoCheck;
+        saveUpdatePrefs();
+        showToast(state.update.autoCheck ? '已开启自动检查更新（24 小时冷却）' : '已关闭自动检查更新');
+        render();
+      };
+    }
+    const viewUpdBtn = document.getElementById('viewUpdateBtn');
+    if (viewUpdBtn) viewUpdBtn.onclick = openUpdateModal;
+    const viewUpdBannerBtn = document.getElementById('viewUpdateBannerBtn');
+    if (viewUpdBannerBtn) viewUpdBannerBtn.onclick = openUpdateModal;
+    const dismissUpdBtn = document.getElementById('dismissUpdateBtn');
+    if (dismissUpdBtn && state.update.info) {
+      dismissUpdBtn.onclick = () => {
+        state.update.dismissedTag = state.update.info.tagName;
+        saveUpdatePrefs();
+        render();
+      };
+    }
+    const copyRelUrlBtn = document.getElementById('copyReleaseUrlBtn');
+    if (copyRelUrlBtn) {
+      copyRelUrlBtn.onclick = () => {
+        const url =
+          state.update.info && C.isTrustedReleaseUrl(state.update.info.htmlUrl)
+            ? state.update.info.htmlUrl
+            : RELEASES_PAGE_URL;
+        copyText(url, '已复制 GitHub Releases 链接');
+      };
+    }
+  }
+
+  function openUpdateModal() {
+    const info = state.update.info;
+    if (!info) return;
+    const modal = document.getElementById('modalContent');
+    if (!modal) return;
+    const safeUrl = C.isTrustedReleaseUrl(info.htmlUrl) ? info.htmlUrl : RELEASES_PAGE_URL;
+    const zipLine = info.ksuZipAsset
+      ? `<div class="label-xs mono">KSU 模块包：${esc(info.ksuZipAsset.name)}${
+          info.ksuZipAsset.sha256 ? ` · SHA-256 ${esc(info.ksuZipAsset.sha256.slice(0, 16))}…` : ''
+        }</div>`
+      : '';
+    modal.innerHTML = `
+      <div class="title-md">发现新版本 ${esc(info.tagName)}</div>
+      <div style="font-size:13px;font-weight:600">当前 ${esc(APP_VERSION)} → 最新 ${esc(info.tagName)}</div>
+      ${zipLine}
+      <div class="subbox" style="max-height:220px;overflow:auto;white-space:pre-wrap;font-size:12px">${esc(
+        info.body || '无详细更新日志，请前往 GitHub Release 页面查看。'
+      )}</div>
+      <div class="muted" style="font-size:12px">KernelSU 管理器已支持通过 <code>updateJson</code> 直接在线更新本模块。</div>
+      <div class="row-between" style="justify-content:flex-end;gap:8px;flex-wrap:wrap">
+        <button id="modalDismissUpdate" type="button">忽略此版本</button>
+        <button id="modalCopyRelease" type="button">复制链接</button>
+        <a id="modalOpenRelease" class="primary" style="text-decoration:none;padding:8px 12px;border-radius:10px" href="${esc(
+          safeUrl
+        )}" target="_blank" rel="noopener noreferrer">打开 Release</a>
+        <button id="modalCloseUpdate" type="button">关闭</button>
+      </div>
+    `;
+    openModal();
+    const closeBtn = document.getElementById('modalCloseUpdate');
+    if (closeBtn) closeBtn.onclick = closeModal;
+    const dismissBtn = document.getElementById('modalDismissUpdate');
+    if (dismissBtn) {
+      dismissBtn.onclick = () => {
+        state.update.dismissedTag = info.tagName;
+        saveUpdatePrefs();
+        closeModal();
+        render();
+      };
+    }
+    const copyBtn = document.getElementById('modalCopyRelease');
+    if (copyBtn) copyBtn.onclick = () => copyText(safeUrl, '已复制 Release 链接');
   }
 
   async function copyText(text, successMsg) {
@@ -260,3 +343,5 @@
     if (document.hidden) stopQptMonitor();
   });
   window.addEventListener('pagehide', stopQptMonitor);
+  loadUpdatePrefs();
+  maybeAutoCheckUpdates();
