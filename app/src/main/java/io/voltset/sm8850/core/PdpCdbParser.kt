@@ -202,7 +202,9 @@ object PdpCdbParser {
             )
             pos += RECORD_SIZE
         }
-        require(out.isNotEmpty() && (pos until blob.size).all { blob[it] == 0.toByte() }) {
+        val validEmptyTable = out.isEmpty() && blob.size >= RECORD_SIZE && blob.size % RECORD_SIZE == 0
+        val validTail = (pos until blob.size).all { blob[it] == 0.toByte() }
+        require((out.isNotEmpty() || validEmptyTable) && validTail) {
             "$label OEM Set 表为空或包含无法识别的记录尾部"
         }
         return out

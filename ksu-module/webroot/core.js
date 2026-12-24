@@ -212,7 +212,9 @@
       });
       pos += PDP_CDB_RECORD_SIZE;
     }
-    if (!out.length || blob.subarray(pos).some((v) => v !== 0)) {
+    const validEmptyTable = out.length === 0 && blob.length >= PDP_CDB_RECORD_SIZE && blob.length % PDP_CDB_RECORD_SIZE === 0;
+    const validTail = !blob.subarray(pos).some((v) => v !== 0);
+    if ((!out.length && !validEmptyTable) || !validTail) {
       throw new Error(`${label} OEM Set 表为空或包含无法识别的记录尾部`);
     }
     return out;
@@ -1837,12 +1839,17 @@
         blocking: true,
       });
     } else if (!nonZeroSets.length) {
+      const isEmptyTable =
+        !(input.pdpCdb.clus0Records && input.pdpCdb.clus0Records.length) &&
+        !(input.pdpCdb.clus1Records && input.pdpCdb.clus1Records.length);
       items.push({
         id: 'pdp_cdb',
         title: 'pdp_cdb 固件调压表',
         status: 'FAIL',
-        summary: '所有 Set 档位均为 0 mV',
-        detail: `已解出 ${input.pdpCdbPath || 'pdp_cdb'}：已识别档位的有效 CX/MX 偏移均为 0 mV。相同电压曲线不能凭 SCMI 确认唯一运行档位。`,
+        summary: isEmptyTable ? '原厂固件未配置任何 OEM 调压条目（空表）' : '所有 Set 档位均为 0 mV',
+        detail: isEmptyTable
+          ? `已解出 ${input.pdpCdbPath || 'pdp_cdb'}（ELF32/CFDB v3 结构完整），但 PDP0/PDP1 OEM_VOLTAGE_ADJUSTMENTS 仅含零终止符、无任何调压规则，说明厂商未在该固件中内置 OEM Set 降压档位。`
+          : `已解出 ${input.pdpCdbPath || 'pdp_cdb'}：已识别档位的有效 CX/MX 偏移均为 0 mV。相同电压曲线不能凭 SCMI 确认唯一运行档位。`,
         blocking: true,
       });
     } else if (!undervoltSets.length) {

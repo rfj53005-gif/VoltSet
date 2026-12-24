@@ -217,6 +217,16 @@ object CompatibilityChecker {
                 detail = input.pdpCdbError ?: "未找到或无法按 ELF32/CFDB v3 解码 pdp_cdb 分区，无法确定是否存在 OEM 电压档位。",
                 blocking = true,
             )
+            nonZeroSets.isEmpty() &&
+                input.pdpCdb.clus0Records.isEmpty() &&
+                input.pdpCdb.clus1Records.isEmpty() -> CompatibilityCheckItem(
+                id = "pdp_cdb",
+                title = "pdp_cdb 固件调压表",
+                status = CheckStatus.FAIL,
+                summary = "原厂固件未配置任何 OEM 调压条目（空表）",
+                detail = "已解出 ${input.pdpCdbPath ?: "pdp_cdb"}（ELF32/CFDB v3 结构完整），但 PDP0/PDP1 OEM_VOLTAGE_ADJUSTMENTS 仅含零终止符、无任何调压规则，说明厂商未在该固件中内置 OEM Set 降压档位。",
+                blocking = true,
+            )
             nonZeroSets.isEmpty() -> CompatibilityCheckItem(
                 id = "pdp_cdb",
                 title = "pdp_cdb 固件调压表",

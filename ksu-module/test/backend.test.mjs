@@ -299,7 +299,51 @@ test('restore_on_boot pauses on pstore crash keywords, ignores benign pstore log
   assert.equal(benignRun.status, 0, benignRun.stderr);
   assert.match(benignRun.stdout, /action=dry_run_would_write/);
 
+  // mtdoops / DEBUG lines in console-ramoops must NOT false-positive as Oops/BUG crashes.
+  f.write(
+    '/sys/fs/pstore/console-ramoops-0',
+    [
+      'Command line: loglevel=6 console=ttynull mtdoops.devname=/dev/block/by-name/oops mtdoops.bootmode=normal',
+      '[    2.012345][   T702] mtdoops: <monitor fail>mtdoops_init_header-402:mtdoops_header magic',
+      'DEBUG: normal init sequence',
+      '',
+    ].join('\n'),
+  );
+  const mtdoopsRun = f.boot(['--dry-run']);
+  assert.equal(mtdoopsRun.status, 0, mtdoopsRun.stderr);
+  assert.match(mtdoopsRun.stdout, /action=dry_run_would_write/);
+  const mtdoopsStatus = f.backend('status');
+  assert.equal(mtdoopsStatus.status, 0, mtdoopsStatus.stderr);
+  assert.match(mtdoopsStatus.stdout, /^pstore_crash=none$/m);
+
+  // Benign console-ramoops must NOT hide a subsequent dmesg-ramoops crash dump.
+  f.write('/sys/fs/pstore/dmesg-ramoops-0', 'raw oops buffer\n');
+  const dmesgFallbackStatus = f.backend('status');
+  assert.equal(dmesgFallbackStatus.status, 0, dmesgFallbackStatus.stderr);
+  assert.match(dmesgFallbackStatus.stdout, /^pstore_crash=dmesg-ramoops-0 \(present\)$/m);
+  fs.unlinkSync(f.at('/sys/fs/pstore/dmesg-ramoops-0'));
+
+  // Real Oops:/BUG: patterns must trigger skipped_pstore, pause config, and surface in status.
+  for (const [idx, crashLine] of [
+    '[   28.384279][ T3805] Internal error: Oops: 0000000086000006',
+    'Oops: fatal exception',
+    'BUG: unable to handle page fault',
+  ].entries()) {
+    f.write('/proc/sys/kernel/random/boot_id', `00000000-0000-0000-0000-00000000010${idx}\n`);
+    f.write(CONF, `enabled=1\ntarget_set=6\npdp_cdb_sha256=${hash}\n`);
+    f.write('/sys/fs/pstore/console-ramoops-0', `boot log\n${crashLine}\n`);
+    const crashRun = f.boot([]);
+    assert.equal(crashRun.status, 0, crashRun.stderr);
+    assert.equal(f.status().action, 'skipped_pstore', crashLine);
+    assert.equal(fs.readFileSync(f.at(CONF), 'utf8'), 'enabled=0\ntarget_set=6\n', crashLine);
+    const crashStatus = f.backend('status');
+    assert.equal(crashStatus.status, 0, crashStatus.stderr);
+    assert.match(crashStatus.stdout, /^pstore_crash=console-ramoops-0: /m, crashLine);
+  }
+
   // Real Kernel panic keyword in pstore must trigger skipped_pstore and pause config.
+  f.write('/proc/sys/kernel/random/boot_id', `${BOOT}\n`);
+  f.write(CONF, `enabled=1\ntarget_set=6\npdp_cdb_sha256=${hash}\n`);
   f.write('/sys/fs/pstore/console-ramoops-0', 'boot log\nKernel panic - not syncing: Fatal exception\n');
   const panicRun = f.boot([]);
   assert.equal(panicRun.status, 0, panicRun.stderr);
@@ -756,7 +800,7 @@ test('backend reads/writes 12-col power records, rejects malformed CSV, and read
   const f = fixture(t);
   f.write(DATA + '/persistent/auto-restore.conf', 'enabled=1\ntarget_set=6\n');
   f.write(DATA + '/persistent/auto-restore.status', 'boot_id=' + BOOT + '\naction=refreshed\n');
-  f.write('/sys/fs/pstore/console-ramoops-0', 'panic trace\n');
+  f.write('/sys/fs/pstore/console-ramoops-0', 'Kernel panic - not syncing: test\n');
   f.stub('getprop', [
     'case "$1" in',
     '  ro.boot.slot_suffix) echo _a ;;',

@@ -694,16 +694,51 @@ test('pdp_cdb distinguishes explicit zero offsets from missing, empty, or unknow
     });
     return b;
   }
+  function cfdbEntries(entries) {
+    const blobBytes = entries.reduce((n, [, t, v]) => n + (t === 2 ? v.length : 0), 0);
+    let pos = 16 + entries.length * 16;
+    const b = Buffer.alloc(pos + blobBytes);
+    b.writeUInt32LE(0x0003dbcf);
+    b.writeUInt32LE(entries.length, 4);
+    entries.forEach(([hash, type, v], i) => {
+      const start = 16 + i * 16;
+      b.writeUInt32LE(hash, start);
+      if (type === 0) {
+        b.writeUInt32LE(v || 0, start + 4);
+        b.writeUInt32LE(4 * 256, start + 8);
+      } else {
+        b.writeUInt32LE(pos, start + 4);
+        b.writeUInt32LE(v.length * 256 + type, start + 8);
+        v.copy(b, pos);
+        pos += v.length;
+      }
+    });
+    return b;
+  }
   const little = 0x0e675698;
   const big = 0x7ac09099;
+  const overrideHash = 0xb47a3c0b;
   const zero = cfdb([[little, record()], [big, record()]]);
   const decoded = C.parsePdpCdb(zero);
   assert.ok(decoded.sets.every((s) => s.clus0.isNoOp && s.clus1.isNoOp));
   assert.throws(() => C.parsePdpCdb(cfdb([[little, record()]])), /PDP1.*布局未识别/);
   assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, record(1, 99)]])), /PDP1.*模式无法识别/);
-  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, Buffer.alloc(13)]])), /PDP1.*表为空/);
+  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, Buffer.alloc(0)]])), /PDP1.*表为空/);
+  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, Buffer.alloc(5)]])), /PDP1.*表为空/);
+  assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, Buffer.alloc(14)]])), /PDP1.*记录尾部/);
   assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, record()], [big, record()]])), /PDP1.*布局未识别/);
   assert.throws(() => C.parsePdpCdb(cfdb([[little, record()], [big, Buffer.concat([record(), Buffer.from([1])])]])), /PDP1.*记录尾部/);
+
+  const emptyTable = C.parsePdpCdb(cfdbEntries([
+    [little, 2, Buffer.alloc(13)],
+    [big, 2, Buffer.alloc(13)],
+    [overrideHash, 0, 0],
+  ]));
+  assert.equal(emptyTable.overrideSetId, 0);
+  assert.equal(emptyTable.clus0Records.length, 0);
+  assert.equal(emptyTable.clus1Records.length, 0);
+  assert.ok(emptyTable.sets.every((s) => s.clus0.isNoOp && s.clus1.isNoOp));
+
   const base = Array.from({ length: 12 }, (_, i) => ({
     domain: i < 6 ? 0 : 1, freqKhz: 384000 + i * 100000, levelIndex: i % 6,
     voltageMv: 800, exactFormulaMatch: true,
@@ -714,6 +749,42 @@ test('pdp_cdb distinguishes explicit zero offsets from missing, empty, or unknow
     assert.equal(result.setId, null);
     assert.match(result.summary, /无偏移候选无法区分/);
   }
+  const emptyInferred = C.inferRunningSetDetailed(emptyTable.sets, base, base, {}, cdt, [1]);
+  assert.equal(emptyInferred.setId, null);
+  assert.match(emptyInferred.summary, /无偏移候选无法区分/);
+
+  const compat = C.evaluateCompatibility({
+    socModel: 'SM8850',
+    isSm8850: true,
+    pageSizeBytes: 4096,
+    debugfsPath: '/sys/kernel/debug',
+    debugfsPrivateNs: false,
+    adjBackend: 'DEBUGFS',
+    adjAvailable: true,
+    adjSetNodePresent: true,
+    adjError: null,
+    sdamCpussIndex: 1,
+    sdamGlobalIndex: 1,
+    reg7151Hex: '99',
+    pdpCdbPath: '/dev/block/by-name/pdp_cdb_b',
+    pdpCdb: emptyTable,
+    pdpCdbError: null,
+    pdpFwPath: null,
+    pdpHardwareLimits: null,
+    pdpFwError: null,
+    cdtStatus: cdt,
+    scmiModuleAsset: null,
+    scmiSource: 'ENERGY_MODEL',
+    scmiError: null,
+    scmiPoints: base,
+  });
+  assert.equal(compat.level, 'UNSUPPORTED');
+  const cdbItem = compat.items.find((i) => i.id === 'pdp_cdb');
+  assert.equal(cdbItem.status, 'FAIL');
+  assert.match(cdbItem.summary, /原厂固件未配置任何 OEM 调压条目（空表）/);
+  const lockItem = compat.items.find((i) => i.id === 'override_lock');
+  assert.equal(lockItem.status, 'PASS');
+  assert.match(lockItem.summary, /未锁定（0）/);
 });
 
 test('parseCprRails parses SM8850 rails, deltas, and Key 7 hint parity', () => {

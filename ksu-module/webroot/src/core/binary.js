@@ -202,7 +202,9 @@
       });
       pos += PDP_CDB_RECORD_SIZE;
     }
-    if (!out.length || blob.subarray(pos).some((v) => v !== 0)) {
+    const validEmptyTable = out.length === 0 && blob.length >= PDP_CDB_RECORD_SIZE && blob.length % PDP_CDB_RECORD_SIZE === 0;
+    const validTail = !blob.subarray(pos).some((v) => v !== 0);
+    if ((!out.length && !validEmptyTable) || !validTail) {
       throw new Error(`${label} OEM Set 表为空或包含无法识别的记录尾部`);
     }
     return out;

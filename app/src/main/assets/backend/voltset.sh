@@ -970,6 +970,8 @@ join_lines_csv() {
     awk 'NF { printf "%s%s", (c++ ? "," : ""), $0 } END { if (!c) printf "none"; printf "\n" }'
 }
 
+PSTORE_CRASH_REGEX='Kernel panic|Watchdog|(^|[^A-Za-z0-9_])BUG:|(^|[^A-Za-z0-9_])Oops:|Internal error|Subsystem restart'
+
 emit_system_probe() {
     local hint_dbg=${1:-} mod_loaded=${2:-0} mod_files=${3:-}
     local debugfs_mounts debugfs_volt_nodes pdp_cdt_partitions by_name_dirs scmi_drivers scmi_count cpufreq_policies
@@ -1083,15 +1085,20 @@ emit_system_probe() {
     pstore_crash=none
     for pf in /sys/fs/pstore/console-ramoops-0 /sys/fs/pstore/console-ramoops /sys/fs/pstore/dmesg-ramoops-0; do
         [ -r "$pf" ] && [ -s "$pf" ] || continue
-        hit=$(grep -iE 'Kernel panic|Watchdog|BUG:|Oops|Internal error|Subsystem restart' "$pf" 2>/dev/null |
+        hit=$(grep -iE "$PSTORE_CRASH_REGEX" "$pf" 2>/dev/null |
             tail -n 1 | tr '\r\n\t' '   ' | tr -cd '[:print:]' |
             awk '{ gsub(/^[ \t]+|[ \t]+$/, ""); print substr($0, 1, 120); exit }' || true)
         if [ -n "$hit" ]; then
             pstore_crash="$(basename "$pf"): $hit"
-        else
-            pstore_crash="$(basename "$pf") (present)"
+            break
         fi
-        break
+        case "$(basename "$pf")" in
+            dmesg-ramoops*)
+                if [ "$pstore_crash" = none ]; then
+                    pstore_crash="$(basename "$pf") (present)"
+                fi
+                ;;
+        esac
     done
 
     printf 'PROBE_BEGIN\n'
@@ -1306,7 +1313,7 @@ check_pstore_crash_breaker() {
     local dry_run="$1" target_set="$2" pf
     for pf in /sys/fs/pstore/console-ramoops-0 /sys/fs/pstore/console-ramoops /sys/fs/pstore/dmesg-ramoops-0; do
         [ -r "$pf" ] && [ -s "$pf" ] || continue
-        if grep -iEq 'Kernel panic|Watchdog|BUG:|Oops|Internal error|Subsystem restart' "$pf" 2>/dev/null; then
+        if grep -iEq "$PSTORE_CRASH_REGEX" "$pf" 2>/dev/null; then
             if [ "$dry_run" = 0 ] && ! write_auto_restore_config 0 "$target_set" "" 0; then
                 write_auto_restore_status skipped_pstore "" "检测到内核崩溃残留日志（$(basename "$pf")），本次已跳过，关闭自动写入配置失败"
             else
